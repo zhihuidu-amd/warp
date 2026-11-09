@@ -307,7 +307,10 @@ static inline hiprtcResult wp_hiprtcCompileProgram(hiprtcProgram prog, int numOp
         //
         //   --device-as-default-execution-space
         //       DOES change semantics, and dropping it here is why the tile
-        //       headers carry WP_TILE_DEFAULT_DEVICE_BEGIN/_END. warp.cu pushes
+        //       tile headers once carried WP_TILE_DEFAULT_DEVICE_BEGIN/_END for
+        //       this reason; they were removed once upstream annotated those
+        //       entry points CUDA_CALLABLE (NVIDIA/warp #1973, #2151, #2175)
+        //       and a gfx942 A/B confirmed the markers were redundant. warp.cu pushes
         //       this option on every JIT compile. On NVRTC it makes every
         //       unannotated function __device__; hiprtc has no equivalent
         //       spelling, so clang falls back to its default of __host__ and
