@@ -56,7 +56,7 @@ __global__ void compute_mesh_edge_lengths(int n, const vec3* points, const int* 
 
 __global__ void compute_average_mesh_edge_length(int n, float* sum_edge_lengths, Mesh* m)
 {
-    m->average_edge_length = sum_edge_lengths[n - 1] / (3 * n);
+    m->average_edge_length = n > 0 ? sum_edge_lengths[n - 1] / (3 * n) : 0.0f;
 }
 
 __global__ void bvh_refit_with_solid_angle_kernel(
@@ -329,11 +329,18 @@ uint64_t wp_mesh_create_device(
     }
 #endif
     {
-        wp::bvh_create_device(
-            mesh.context, mesh.lowers, mesh.uppers, num_tris, constructor_type, groups, bvh_leaf_size, mesh.bvh
-        );
-        // we need to overwrite mesh.bvh because it is not initialized when we construct it on device
-        wp_memcpy_h2d(WP_CURRENT_CONTEXT, &(mesh_device->bvh), &mesh.bvh, sizeof(wp::BVH));
+        if (!wp::bvh_create_device(
+                mesh.context, mesh.lowers, mesh.uppers, num_tris, constructor_type, groups, bvh_leaf_size, mesh.bvh
+            )) {
+            wp_mesh_free_device_allocations(mesh, mesh_device);
+            return 0;
+        }
+        // The device descriptor was uploaded before the BVH was constructed.
+        if (!wp_memcpy_h2d(WP_CURRENT_CONTEXT, &(mesh_device->bvh), &mesh.bvh, sizeof(wp::BVH))) {
+            wp::bvh_destroy_device(mesh.bvh);
+            wp_mesh_free_device_allocations(mesh, mesh_device);
+            return 0;
+        }
     }
 
     mesh_add_descriptor(mesh_id, mesh);

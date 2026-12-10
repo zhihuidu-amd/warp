@@ -7,6 +7,7 @@
 
 #if WP_ENABLE_CUDA
 
+#include <atomic>
 #include <vector>
 
 #if WP_ENABLE_HIP
@@ -413,6 +414,7 @@ struct CaptureInfo {
     // body's id and break every "is a child body graph being captured right now?" test.
     CUgraph graph = NULL;
     bool external = false;  // whether this is an external capture
+    std::atomic<bool> conditional_alloc_failed { false };
     cudaStreamCaptureMode mode = cudaStreamCaptureModeThreadLocal;  // mode used to open the capture (for pause/resume)
     std::vector<FreeInfo> tmp_allocs;  // temporary allocations owned by the graph (e.g., staged array fill values)
 };
@@ -448,6 +450,9 @@ enum class ReleaseKind {
 
 // Returns false if an immediate release failed.
 bool release_or_defer(ReleaseKind kind, void* context, uint64_t handle);
+
+// Allocate durable backing during capture. The caller assigns its capture ownership.
+void* alloc_capture_backing(void* context, size_t size, bool use_mempool, const char* tag);
 
 // Release scratch from wp_alloc_device() used exclusively on stream.
 void free_device_on_stream(void* context, void* ptr, void* stream);

@@ -8,10 +8,13 @@ import ctypes
 import enum
 import functools
 import inspect
+import itertools
 import math
 import operator
 import struct
+import sys
 import types
+import weakref
 import zlib
 from collections.abc import Callable, Mapping, Sequence
 from typing import (
@@ -31,6 +34,7 @@ import numpy as np
 
 import warp
 import warp.config
+from warp._src.function_dispatch import default_warp_function, register_api_method, suppress_warp_function
 from warp._src.logger import log_warning
 
 # NumPy versions before 2.4 incorrectly take an undocumented scalar path when
@@ -403,10 +407,27 @@ class uint64(int_base):
 
 
 class handle(uint64):
-    """Type for object handles (Mesh, Volume, BVH) in kernel parameters, struct fields, and arrays.
+    """Object handle type for meshes, volumes, BVHs, and hash grids.
 
-    Behaves identically to ``uint64`` but allows APIC to detect which
-    values need pointer remapping during graph replay.
+    Use this type for scalar object IDs in kernel parameters and struct fields,
+    for example ``mesh: wp.handle``.
+
+    For arrays of object IDs, annotate kernel parameters as ``wp.array[wp.handle]``
+    and construct the arrays with ``dtype=wp.handle``. An annotation alone does not
+    change an array's dtype.
+    An existing Warp array of 64-bit integer IDs can be reinterpreted with
+    ``ids.view(wp.handle)`` without copying its storage.
+
+    Handles use the same native 64-bit representation as :class:`warp.uint64`.
+    See :ref:`object_handle_arrays` for legacy integer compatibility and
+    :ref:`apic_save_load` for resource serialization requirements and limitations.
+
+    A handle does not keep its object alive. Keep the corresponding
+    :class:`warp.Mesh`, :class:`warp.Volume`, :class:`warp.Bvh`, or
+    :class:`warp.HashGrid` alive while its handle is in use.
+
+    :func:`warp.tile_load` and :func:`warp.tile_store` do not yet support
+    arrays with ``dtype=wp.handle``. Handle arrays support ordinary kernel indexing.
     """
 
     _wp_native_name_ = "uint64"
@@ -604,6 +625,8 @@ class Array(Generic[DType, NDim]):
         ndim: int
         size: int
 
+    __warp_function__ = classmethod(default_warp_function)
+
     def __add__(self, other) -> array:
         return warp.map(warp.add, self, other)  # type: ignore
 
@@ -800,6 +823,416 @@ def _is_bit_converted_float(dtype):
     return dtype is float16 or dtype is bfloat16
 
 
+# Vector and matrix constructors call these directly: `super()` allocates a
+# proxy on every call, and a module global is cheaper to look up than an
+# attribute of another module.
+_array_setitem = ctypes.Array.__setitem__
+_array_getitem = ctypes.Array.__getitem__
+_chain_rows = itertools.chain.from_iterable
+_ndarray = np.ndarray
+
+if sys.version_info >= (3, 12):
+    # Unlike `memoryview()`, this also reads the storage of float16 and
+    # bfloat16 values as-is: they override `__buffer__()`.
+    _array_buffer = ctypes.Array.__buffer__
+else:
+
+    def _array_buffer(value, flags):
+        return memoryview(value)
+
+
+# Native functions that convert the bits stored by float16 and bfloat16 back to
+# a float, by scalar type. See `_resolve_bits_exporter()`.
+_bits_exporters = {}
+
+
+def _resolve_bits_importer(dtype):
+    """Return the native function that converts a value to the bits that float16 or bfloat16 stores.
+
+    The native library isn't loaded yet when the built-in types are created, so their constructors call this on
+    first use. See ``import_bits()`` in ``vector()``.
+    """
+    core = warp._src.context.runtime.core
+    return core.wp_float_to_half_bits if dtype is float16 else core.wp_float_to_bfloat16_bits
+
+
+def _resolve_bits_exporter(dtype):
+    """Return the native function that converts the bits that float16 or bfloat16 stores back to a float."""
+    core = warp._src.context.runtime.core
+    exporter = core.wp_half_bits_to_float if dtype is float16 else core.wp_bfloat16_bits_to_float
+    _bits_exporters[dtype] = exporter
+    return exporter
+
+
+def _composite_storage_np_dtype(dtype, ctype):
+    """Return the NumPy dtype whose bytes match the storage of a vector or matrix type, or ``None``."""
+    if dtype is float16:
+        return np.dtype(np.float16)
+
+    # A NumPy bool can be any nonzero byte. See `copies_bytes` in `vector()`.
+    if dtype is bool or dtype is bfloat16 or dtype in (Scalar, Float, Int):
+        return None
+
+    return np.dtype(ctype)
+
+
+# Maps every nonzero byte to 1, the only byte that kernels read as a true bool.
+_BOOL_BYTES = bytes((0,) + (1,) * 255)
+
+
+def _store_numpy_values(value, arg, dtype, storage_np_dtype, import_bits, all_components):
+    """Store the items of a NumPy array in a vector or matrix that has as many components.
+
+    Returns ``False`` for the arrays whose items need to be unpacked one at a time instead.
+    """
+    arg_dtype = arg.dtype
+    if arg_dtype is storage_np_dtype:
+        # The array's bytes are already in the storage's format. A subclass that
+        # stores other ctypes values turns this off, see `__init_subclass__()`
+        # in `vector()`.
+        _array_buffer(value, 0).cast("B")[:] = arg.tobytes()
+        return True
+
+    if arg_dtype.kind in "fiu" or (arg_dtype.kind == "b" and dtype is bool):
+        # `tolist()` gives the values that unpacking the array's scalars
+        # converts to. Float and integer arrays only, and bool arrays for a bool
+        # type: integer types reject NumPy booleans, but would accept the Python
+        # ones.
+        try:
+            values = arg.tolist() if arg.ndim == 1 else arg.ravel().tolist()
+            if import_bits is not None:
+                values = tuple(map(import_bits, values))
+            _array_setitem(value, all_components, values)
+            return True
+        except Exception:
+            # Unpacking raises the error to report.
+            pass
+
+    return False
+
+
+def _store_composite_values(value, arg, arg_type, arg_hint, dtype, bool_bytes, import_bits, all_components, converts):
+    """Store the components of a vector, matrix, quaternion, or transformation in a value of the same shape.
+
+    Returns ``False`` for the values whose components need to be unpacked one at a time instead, which includes
+    every value that needs converting when ``converts`` is false.
+    """
+    arg_dtype = arg_type._wp_scalar_type_
+    if arg_dtype is dtype:
+        value_type = type(value)
+        if arg_hint is value_type._wp_generic_type_hint_:
+            # Another class with the same type parameters, such as
+            # `wp.types.vector(3, float)` for `wp.vec3f`: copy its bytes.
+            if dtype is not bool:
+                # A subclass that stores other ctypes values is converted below.
+                if arg_type._type_ is value_type._type_:
+                    _array_buffer(value, 0).cast("B")[:] = _array_buffer(arg, 0).cast("B")
+                    return True
+            elif bool_bytes is not None and arg_type._type_ is ctypes.c_bool:
+                # A bool can be stored as any nonzero byte, but kernels only
+                # read 1 as true.
+                _array_buffer(value, 0).cast("B")[:] = _array_buffer(arg, 0).tobytes().translate(bool_bytes)
+                return True
+
+    if converts:
+        # Another kind or scalar type: convert the stored values, which
+        # unpacking them would give too. Scalar types that are equal under two
+        # names, such as `wp.handle` and `wp.uint64`, convert to the same bytes.
+        try:
+            values = _array_getitem(arg, all_components)
+            if arg_type._wp_is_bit_converted_:
+                values = tuple(map(_bits_exporters.get(arg_dtype) or _resolve_bits_exporter(arg_dtype), values))
+            if import_bits is not None:
+                values = tuple(map(import_bits, values))
+            _array_setitem(value, all_components, values)
+            return True
+        except Exception:
+            # Unpacking raises the error to report.
+            pass
+
+    return False
+
+
+def _read_components(value, length):
+    """Return the ``length`` components of ``value`` as Python scalars.
+
+    Returns ``None`` for the values whose components need to be unpacked one at a time instead.
+    """
+    value_type = type(value)
+    if value_type is tuple or value_type is list:
+        return value if len(value) == length else None
+
+    if value_type is _ndarray:
+        # Float and integer arrays only: see the vector constructor.
+        if value.shape == (length,) and value.dtype.kind in "fiu":
+            return value.tolist()
+
+        return None
+
+    if (
+        getattr(value_type, "_wp_generic_type_hint_", None) is not None
+        and getattr(value_type, "_shape_", None) == (length,)
+        and not value_type._wp_is_bit_converted_
+    ):
+        return _array_getitem(value, slice(0, length))
+
+    return None
+
+
+def _decode_bit_converted_floats(bits: np.ndarray, scalar_type: type) -> np.ndarray:
+    """Return the values of float16 or bfloat16 bits as a NumPy array."""
+    if scalar_type is float16:
+        return bits.view(np.float16)
+    return _np_bfloat16_bits_to_float32(bits)
+
+
+# Whether NumPy reads float16 and bfloat16 composite values as their values rather than
+# their stored bits. Python 3.12 is the first to let these types export a buffer of their own.
+_NUMPY_READS_BIT_CONVERTED_FLOATS = sys.version_info >= (3, 12)
+
+
+def _export_float16_composite_buffer(self, flags):
+    """Export the stored bits of a float16 composite value as the float16 values that they encode."""
+    return ctypes.Array.__buffer__(self, flags).cast("B").cast("e")
+
+
+def _refuse_bfloat16_composite_buffer(self, flags):
+    """Refuse to export a bfloat16 composite value as a buffer, so that NumPy reads it through ``__array__()``."""
+    raise BufferError("No buffer format describes bfloat16 values")
+
+
+def _read_bfloat16_composite_array(self, dtype=None, copy=None):
+    """Return the values of a bfloat16 composite value as a new float32 NumPy array."""
+    if copy is False:
+        raise ValueError("bfloat16 values can only be read into a new array")
+    values = _np_bfloat16_bits_to_float32(np.frombuffer(ctypes.Array.__buffer__(self, 0), dtype=np.uint16))
+    return values if dtype is None else values.astype(dtype, copy=False)
+
+
+# Types that NumPy reads as scalars even though some of them are sequences.
+_NUMPY_SCALAR_TYPES = (float, int, complex, str, bytes, np.generic)
+
+# Types that NumPy never reads as sequences of items.
+_NUMPY_NON_SEQUENCE_TYPES = (*_NUMPY_SCALAR_TYPES, np.ndarray, ctypes.Array)
+
+_PySequence_Check = ctypes.pythonapi.PySequence_Check
+_PySequence_Check.argtypes = (ctypes.py_object,)
+_PySequence_Check.restype = ctypes.c_int
+
+_PyObject_CheckBuffer = ctypes.pythonapi.PyObject_CheckBuffer
+_PyObject_CheckBuffer.argtypes = (ctypes.py_object,)
+_PyObject_CheckBuffer.restype = ctypes.c_int
+
+# Most dimensions NumPy allows in an array (32 before NumPy 2). Deeper inputs are left
+# for NumPy to reject, which also stops the walk through sequences that contain themselves.
+_NUMPY_MAX_DIMS = 64
+
+# How many composite values have their bytes joined at a time. A join holds memory for
+# every value that it joins until it returns, which slows down longer joins.
+_COMPOSITE_JOIN_BATCH_COUNT = 65_536
+
+
+def _is_numpy_sequence(value) -> builtins.bool:
+    """Check if NumPy reads a value as a sequence of items, like a list, rather than as a scalar or an array.
+
+    NumPy reads strings as scalars, and objects with a buffer or an array interface as
+    arrays. It reads other objects as sequences when they support indexing and ``len()``.
+    """
+    if (
+        isinstance(value, (str, bytes))
+        or _PyObject_CheckBuffer(value)
+        or hasattr(value, "__array__")
+        or hasattr(value, "__array_interface__")
+        or hasattr(value, "__array_struct__")
+        or not _PySequence_Check(value)
+    ):
+        return False
+    try:
+        len(value)
+    except Exception:
+        return False
+    return True
+
+
+def _read_numpy_sequences(value, max_depth):
+    """Read every sequence in ``value`` that NumPy would read, down to ``max_depth`` levels, into a tuple."""
+    if max_depth >= 0 and (type(value) in (list, tuple) or _is_numpy_sequence(value)):
+        return tuple(map(_read_numpy_sequences, value, itertools.repeat(max_depth - 1)))
+    return value
+
+
+@functools.cache
+def _get_composite_buffer_dtypes(composite_type: type) -> tuple[np.dtype, np.dtype]:
+    """Return the NumPy dtypes of a composite value's raw bytes and of its stored scalars."""
+    return np.dtype((np.void, ctypes.sizeof(composite_type))), np.dtype(composite_type._type_)
+
+
+def _is_composite_cast_left_to_numpy(composite_type: type, dtype) -> builtins.bool:
+    """Check if NumPy must read composite values of a type one at a time to cast them to ``dtype``.
+
+    NumPy's results for NaN, infinite, and out-of-range float32 and float64 values cast to an
+    integer type depend on how it splits the cast, so these casts stay as NumPy does them.
+    """
+    return dtype is not None and composite_type._wp_scalar_type_ in (float32, float64) and np.dtype(dtype).kind in "iu"
+
+
+def _copy_composite_values(values, count: int, composite_type: type) -> np.ndarray:
+    """Copy ``count`` composite values of one type into a NumPy array of their values, one row per value."""
+    bytes_dtype, scalar_dtype = _get_composite_buffer_dtypes(composite_type)
+    if composite_type._wp_is_bit_converted_ and _NUMPY_READS_BIT_CONVERTED_FLOATS:
+        # These values don't export their stored bits, so read them through the base type.
+        result = np.fromiter(map(ctypes.Array.__buffer__, values, itertools.repeat(0)), dtype=bytes_dtype, count=count)
+        result = result.view(scalar_dtype).reshape(count, -1)
+    else:
+        if count <= _COMPOSITE_JOIN_BATCH_COUNT:
+            buffer = bytearray().join(values)
+        else:
+            # Join slices of a list, which take less time to join than batches read from an iterator.
+            if type(values) not in (list, tuple):
+                values = list(values)
+            buffer = bytearray()
+            for start in range(0, count, _COMPOSITE_JOIN_BATCH_COUNT):
+                buffer += b"".join(values[start : start + _COMPOSITE_JOIN_BATCH_COUNT])
+        result = np.ndarray((count, composite_type._length_), scalar_dtype, buffer)
+    if composite_type._wp_is_bit_converted_:
+        return _decode_bit_converted_floats(result, composite_type._wp_scalar_type_)
+    return result
+
+
+def _convert_composites_to_numpy(data, dtype=None, max_depth=_NUMPY_MAX_DIMS):
+    """Replace the composite values (vectors, matrices, quaternions, transformations) in ``data`` with NumPy arrays.
+
+    NumPy reads composite values one at a time, which is much slower than copying a whole
+    sequence of them at once. Before Python 3.12, it also reads float16 and bfloat16 ones
+    through their raw ``uint16`` bits, as if the bits were the values.
+
+    Args:
+        data: The data to convert.
+        dtype: The NumPy type that the result gets cast to, if any.
+        max_depth: How many levels of sequences NumPy still allows inside ``data``.
+            Anything deeper is left as is.
+    """
+    # Only plain lists and tuples skip NumPy's array protocols: it reads their subclasses
+    # through them when they define one, like any other object.
+    if type(data) not in (list, tuple):
+        if not _NUMPY_READS_BIT_CONVERTED_FLOATS and getattr(data, "_wp_is_bit_converted_", False):
+            return _decode_bit_converted_floats(np.frombuffer(data, dtype=np.uint16), data._wp_scalar_type_)
+        if isinstance(data, np.ndarray) or not _is_numpy_sequence(data):
+            return data
+        # Another sequence, which gets read once into a tuple, as NumPy would.
+        data = tuple(data)
+
+    # A flat sequence of one composite type, the usual case.
+    if data:
+        item_type = type(data[0])
+        if hasattr(item_type, "_wp_generic_type_hint_") and operator.countOf(map(type, data), item_type) == len(data):
+            if _is_composite_cast_left_to_numpy(item_type, dtype):
+                return data
+            return _copy_composite_values(data, len(data), item_type)
+
+    # NumPy only accepts nested sequences whose items at each depth have the same shape,
+    # and reads a composite value as one dimension of scalars, so composite values can
+    # only sit at the one depth that the first item of each sequence reveals.
+    depth = 0
+    first = data
+    while True:
+        while type(first) in (list, tuple):
+            if not first or depth == max_depth:
+                return data
+            first = first[0]
+            depth += 1
+
+        if isinstance(first, _NUMPY_SCALAR_TYPES):
+            # A scalar, so the sequences one depth up hold the scalars.
+            depth -= 1
+        elif isinstance(first, ctypes.Array):
+            pass
+        elif isinstance(first, np.ndarray):
+            depth += first.ndim - 1
+        elif isinstance(first, scalar_and_bool_types):
+            depth -= 1
+        elif _is_numpy_sequence(first):
+            if isinstance(first, (list, tuple)):
+                # A list or tuple subclass, like a named tuple, which gets probed in place
+                # rather than read into a tuple.
+                if not first or depth == max_depth:
+                    return data
+                first = first[0]
+                depth += 1
+                continue
+            # Another sequence: read each one once into a tuple, as NumPy would, and start over.
+            return _convert_composites_to_numpy(_read_numpy_sequences(data, max_depth), dtype, max_depth)
+        else:
+            # Another scalar, or an array-like that NumPy reads as an array.
+            depth += np.ndim(first) - 1
+        break
+
+    if depth <= 0 or (_NUMPY_READS_BIT_CONVERTED_FLOATS and not isinstance(first, ctypes.Array)):
+        # No composite values, or from Python 3.12, no sequence of them to copy in a single pass.
+        return data
+
+    # Gather the sequences that hold the items at that depth, descending only through
+    # lists and tuples so that no other iterable gets consumed.
+    rows = data
+    levels = []
+    for i in range(depth - 1):
+        if i:
+            rows = tuple(itertools.chain.from_iterable(rows))
+        row_types = set(map(type, rows))
+        if not row_types.issubset((list, tuple)):
+            if not all(issubclass(t, _NUMPY_NON_SEQUENCE_TYPES) for t in row_types.difference((list, tuple))):
+                others = itertools.compress(rows, map(operator.not_, map((list, tuple).__contains__, map(type, rows))))
+                if any(map(_is_numpy_sequence, others)):
+                    # Another sequence: read each one once into a tuple, as NumPy would, and start over.
+                    return _convert_composites_to_numpy(_read_numpy_sequences(data, max_depth), dtype, max_depth)
+            if row_types.isdisjoint((list, tuple)):
+                # No list or tuple to hold composite values at the next depth.
+                return data
+            levels = None
+            rows = tuple(itertools.compress(rows, map((list, tuple).__contains__, map(type, rows))))
+        if levels is not None:
+            levels.append(rows)
+
+    # The shape of the sequences while every one at each depth has the same length.
+    shape = [len(data)]
+    for level in levels or ():
+        lengths = set(map(len, level))
+        if len(lengths) != 1:
+            levels = None
+            break
+        shape.append(lengths.pop())
+    count = math.prod(shape) if levels is not None else sum(map(len, rows))
+
+    # The type of the items at that depth, if they all have the same one.
+    item_type = None
+    if count:
+        if depth == 1:
+            first_type = type(data[0])
+        else:
+            first_type = type(rows[0][0] if rows[0] else next(itertools.chain.from_iterable(rows)))
+        items = data if depth == 1 else itertools.chain.from_iterable(rows)
+        if operator.countOf(map(type, items), first_type) == count:
+            item_type = first_type
+
+    if item_type is not None:
+        if not type_is_composite(item_type) or _is_composite_cast_left_to_numpy(item_type, dtype):
+            return data
+        if levels is not None:
+            values = data if depth == 1 else itertools.chain.from_iterable(rows)
+            return _copy_composite_values(values, count, item_type).reshape(*shape, -1)
+        if _NUMPY_READS_BIT_CONVERTED_FLOATS or not item_type._wp_is_bit_converted_:
+            return data
+    elif _NUMPY_READS_BIT_CONVERTED_FLOATS or not any(
+        getattr(t, "_wp_is_bit_converted_", False)
+        for t in set(map(type, data if depth == 1 else itertools.chain.from_iterable(rows)))
+    ):
+        return data
+
+    # Before Python 3.12, float16 and bfloat16 values that NumPy can't take in a single pass
+    # get replaced one sequence at a time.
+    return tuple(map(_convert_composites_to_numpy, data, itertools.repeat(dtype), itertools.repeat(max_depth - 1)))
+
+
 def safe_len(obj):
     try:
         return len(obj)
@@ -953,6 +1386,21 @@ def vector(length, dtype):
     # names `Adjoint.vector_component_index` accepts inside a kernel.
     component_indices = {} if length is Any else {c: i for i, c in enumerate("xyzw"[:length])}
 
+    # `__init__()` reads these, and the constants defined after the class, as
+    # closure variables, which are cheaper than attribute lookups on `self`.
+    is_bit_converted = _is_bit_converted_float(dtype)
+    # The native function that converts a value to the bits that float16 or
+    # bfloat16 stores, or `None` for the other scalar types.
+    import_bits = None
+    if is_bit_converted:
+
+        def import_bits(value):
+            # The native library isn't loaded yet when the built-in types are
+            # created, so the first call replaces this with its function.
+            nonlocal import_bits
+            import_bits = _resolve_bits_importer(dtype)
+            return import_bits(value)
+
     class vec_t(ctypes.Array):
         # ctypes.Array data for length, shape and c type:
         _length_ = 0 if length is Any else length
@@ -975,6 +1423,18 @@ def vector(length, dtype):
         _wp_generic_type_hint_ = Vector
         _wp_constructor_ = "vector"
 
+        def __init_subclass__(cls, **kwargs):
+            nonlocal storage_np_dtype, bool_bytes
+            super().__init_subclass__(**kwargs)
+            if cls._type_ is not vec_t._type_:
+                # A subclass that stores other ctypes values, such as doubles
+                # in a float32 vector, can't take the bytes of a NumPy array,
+                # nor a bool's bytes mapped to 0 and 1. It's rare enough to turn
+                # these byte copies off for every class with these type
+                # parameters, which keeps a check per call out of `__init__()`.
+                storage_np_dtype = None
+                bool_bytes = None
+
         # special handling for float16/bfloat16 type: in this case, data is stored
         # as uint16 but it's actually 16-bit floating-point
         # data. This means we need to convert each of the arguments
@@ -996,36 +1456,107 @@ def vector(length, dtype):
 
         _wp_is_bit_converted_ = _is_bit_converted_float(_wp_scalar_type_)
 
+        # NumPy reads composite values through the buffer that they export, which would
+        # otherwise hold the stored bits of float16 and bfloat16 values.
+        if _wp_is_bit_converted_ and _NUMPY_READS_BIT_CONVERTED_FLOATS:
+            if _wp_scalar_type_ is float16:
+                __buffer__ = _export_float16_composite_buffer
+            else:
+                __buffer__ = _refuse_bfloat16_composite_buffer
+                __array__ = _read_bfloat16_composite_array
+
         def __init__(self, *args):
+            # Each branch writes the storage in as few calls as it can. The
+            # checks on exact types are shortcuts: they only pick out inputs
+            # that the checks after them would handle the same way.
             num_args = len(args)
             if num_args == 0:
-                super().__init__()
-            elif num_args == 1:
-                if type_generic_equal(args[0], self):
-                    # copy constructor.
-                    for i in range(self._shape_[0]):
-                        super().__setitem__(i, vec_t.scalar_import(args[0][i]))
-                elif hasattr(args[0], "__len__"):
-                    # try to copy from expanded sequence, e.g. (1, 2, 3)
-                    self.__init__(*args[0])
+                # `__new__()` already zeroed the storage.
+                return
+
+            if num_args == 1:
+                arg = args[0]
+                arg_type = type(arg)
+                if arg_type is type(self):
+                    if copies_bytes:
+                        # Copy constructor: both have the same storage layout.
+                        _array_buffer(self, 0).cast("B")[:] = _array_buffer(arg, 0).cast("B")
+                        return
+
+                    if bool_bytes is not None:
+                        # The same for a bool, storing each true value as 1.
+                        _array_buffer(self, 0).cast("B")[:] = _array_buffer(arg, 0).tobytes().translate(bool_bytes)
+                        return
+
+                if arg_type is float or arg_type is int:
+                    # Set all elements to the same value.
+                    if is_bit_converted:
+                        arg = import_bits(arg)
+                    _array_setitem(self, all_components, (arg,) * n_components)
+                    return
+
+                if arg_type is tuple or arg_type is list:
+                    num_args = len(arg)
+                    if num_args == n_components > 1:
+                        # Sequence of scalars, e.g. (1, 2, 3).
+                        if is_bit_converted:
+                            arg = tuple(map(import_bits, arg))
+                        _array_setitem(self, all_components, arg)
+                        return
+
+                    if num_args == 1:
+                        self.__init__(*arg)
+                        return
+
+                    # Any other length is handled below, as if the items had
+                    # been given as separate arguments.
+                    args = arg
+                elif arg_type is _ndarray:
+                    if arg.shape == storage_shape and _store_numpy_values(
+                        self, arg, dtype, storage_np_dtype, import_bits, all_components
+                    ):
+                        return
+
+                    self.__init__(*arg)
+                    return
                 else:
-                    # set all elements to the same value
-                    value = vec_t.scalar_import(args[0])
-                    for i in range(self._length_):
-                        super().__setitem__(i, value)
-            elif num_args == self._length_:
-                # set all scalar elements
-                for i in range(self._length_):
-                    super().__setitem__(i, vec_t.scalar_import(args[i]))
-            else:
+                    arg_hint = getattr(arg_type, "_wp_generic_type_hint_", None)
+                    if (
+                        arg_hint is not None
+                        and getattr(arg_type, "_shape_", None) == storage_shape
+                        and _store_composite_values(
+                            self, arg, arg_type, arg_hint, dtype, bool_bytes, import_bits, all_components, True
+                        )
+                    ):
+                        # A vector, quaternion, or transformation with as many
+                        # components.
+                        return
+
+                    if hasattr(arg, "__len__"):
+                        # try to copy from expanded sequence, e.g. (1, 2, 3)
+                        self.__init__(*arg)
+                    else:
+                        # Set all elements to the same value.
+                        if is_bit_converted:
+                            arg = import_bits(arg)
+                        _array_setitem(self, all_components, (arg,) * n_components)
+                    return
+
+            if num_args == n_components:
+                # Set all scalar elements.
+                if is_bit_converted:
+                    args = tuple(map(import_bits, args))
+                _array_setitem(self, all_components, args)
+            elif num_args != 0:
+                # An empty sequence leaves the storage zeroed.
                 raise ValueError(
-                    f"Invalid number of arguments in vector constructor, expected {self._length_} elements, got {num_args}"
+                    f"Invalid number of arguments in vector constructor, expected {n_components} elements, got {num_args}"
                 )
 
         def __getitem__(self, key):
             if isinstance(key, int):
                 if warp.config.legacy_scalar_return_types:
-                    # Legacy path before addressing GH-905.
+                    # Pre-1.12 behavior: return a Python built-in scalar for every dtype.
                     return vec_t.scalar_export(super().__getitem__(key))
 
                 value = vec_t.scalar_export(super().__getitem__(key))
@@ -1179,6 +1710,16 @@ def vector(length, dtype):
             else:
                 raise RuntimeError("NULL pointer exception")
 
+    n_components = vec_t._length_
+    all_components = slice(0, n_components)
+    storage_shape = vec_t._shape_
+    storage_np_dtype = _composite_storage_np_dtype(dtype, vec_t._type_)
+    # Whether a value's bytes can be copied as they are. A bool can be stored as
+    # any nonzero byte, such as by NumPy, but kernels only read 1 as true.
+    copies_bytes = dtype is not bool
+    # The table that maps a bool's bytes to 0 and 1 when copying them.
+    bool_bytes = _BOOL_BYTES if dtype is bool else None
+
     return vec_t
 
 
@@ -1198,6 +1739,21 @@ def matrix(shape, dtype):
         dtype = float32
     elif dtype is builtins.bool:
         dtype = bool
+
+    # `__init__()` reads these, and the constants defined after the class, as
+    # closure variables, which are cheaper than attribute lookups on `self`.
+    is_bit_converted = _is_bit_converted_float(dtype)
+    # The native function that converts a value to the bits that float16 or
+    # bfloat16 stores, or `None` for the other scalar types.
+    import_bits = None
+    if is_bit_converted:
+
+        def import_bits(value):
+            # The native library isn't loaded yet when the built-in types are
+            # created, so the first call replaces this with its function.
+            nonlocal import_bits
+            import_bits = _resolve_bits_importer(dtype)
+            return import_bits(value)
 
     class mat_t(ctypes.Array):
         _length_ = 0 if shape[0] is Any or shape[1] is Any else shape[0] * shape[1]
@@ -1220,6 +1776,14 @@ def matrix(shape, dtype):
         _wp_generic_type_str_ = "mat_t"
         _wp_generic_type_hint_ = Matrix
         _wp_constructor_ = "matrix"
+
+        def __init_subclass__(cls, **kwargs):
+            nonlocal storage_np_dtype, bool_bytes
+            super().__init_subclass__(**kwargs)
+            if cls._type_ is not mat_t._type_:
+                # See `vector()`.
+                storage_np_dtype = None
+                bool_bytes = None
 
         _wp_row_type_ = vector(0 if shape[1] is Any else shape[1], dtype)
         _wp_col_type_ = vector(0 if shape[0] is Any else shape[0], dtype)
@@ -1245,47 +1809,160 @@ def matrix(shape, dtype):
 
         _wp_is_bit_converted_ = _is_bit_converted_float(_wp_scalar_type_)
 
+        # NumPy reads composite values through the buffer that they export, which would
+        # otherwise hold the stored bits of float16 and bfloat16 values.
+        if _wp_is_bit_converted_ and _NUMPY_READS_BIT_CONVERTED_FLOATS:
+            if _wp_scalar_type_ is float16:
+                __buffer__ = _export_float16_composite_buffer
+            else:
+                __buffer__ = _refuse_bfloat16_composite_buffer
+                __array__ = _read_bfloat16_composite_array
+
         def __init__(self, *args):
+            # Each branch writes the storage in as few calls as it can. The
+            # checks on exact types are shortcuts: they only pick out inputs
+            # that the checks after them would handle the same way.
             num_args = len(args)
             if num_args == 0:
-                super().__init__()
-            elif num_args == 1:
-                if type_generic_equal(args[0], self):
-                    # copy constructor.
-                    for i in range(self._shape_[0]):
-                        offset = i * self._shape_[1]
-                        for j in range(self._shape_[1]):
-                            super().__setitem__(offset + j, mat_t.scalar_import(args[0][i, j]))
-                elif hasattr(args[0], "__len__"):
-                    # try to copy from expanded sequence, e.g. [[1, 0], [0, 1]]
-                    self.__init__(*args[0])
+                # `__new__()` already zeroed the storage.
+                return
+
+            if num_args == 1:
+                arg = args[0]
+                arg_type = type(arg)
+                if arg_type is type(self):
+                    if copies_bytes:
+                        # Copy constructor: both have the same storage layout.
+                        _array_buffer(self, 0).cast("B")[:] = _array_buffer(arg, 0).cast("B")
+                        return
+
+                    if bool_bytes is not None:
+                        # The same for a bool, storing each true value as 1.
+                        _array_buffer(self, 0).cast("B")[:] = _array_buffer(arg, 0).tobytes().translate(bool_bytes)
+                        return
+
+                if arg_type is float or arg_type is int:
+                    # Set all elements to the same value.
+                    if is_bit_converted:
+                        arg = import_bits(arg)
+                    _array_setitem(self, all_components, (arg,) * n_components)
+                    return
+
+                if arg_type is tuple or arg_type is list:
+                    num_args = len(arg)
+                    if num_args == n_components > 1:
+                        # Flat sequence of scalars, e.g. [1, 0, 0, 1].
+                        if is_bit_converted:
+                            arg = tuple(map(import_bits, arg))
+                        _array_setitem(self, all_components, arg)
+                        return
+
+                    if num_args == 1:
+                        self.__init__(*arg)
+                        return
+
+                    # Any other length is handled below, as if the items had
+                    # been given as separate arguments.
+                    args = arg
+                elif arg_type is _ndarray:
+                    arg_shape = arg.shape
+                    if (
+                        (rows_convert_alike and arg_shape == storage_shape) or arg_shape == flat_shape
+                    ) and _store_numpy_values(self, arg, dtype, storage_np_dtype, import_bits, all_components):
+                        return
+
+                    self.__init__(*arg)
+                    return
                 else:
-                    # set all elements to the same value
-                    value = mat_t.scalar_import(args[0])
-                    for i in range(self._length_):
-                        super().__setitem__(i, value)
-            elif num_args == self._length_:
-                # set all scalar elements
-                for i in range(self._length_):
-                    super().__setitem__(i, mat_t.scalar_import(args[i]))
-            elif num_args == self._shape_[0]:
-                if any(type_is_vector(x) for x in args):
-                    # row vectors
-                    raise TypeError(
-                        "Passing vectors to `wp.matrix()` isn't supported, use `wp.matrix_from_rows()` or `wp.matrix_from_cols()` instead."
-                    )
+                    arg_hint = getattr(arg_type, "_wp_generic_type_hint_", None)
+                    if arg_hint is not None:
+                        # A vector, matrix, quaternion, or transformation.
+                        if getattr(arg_type, "_shape_", None) == storage_shape and _store_composite_values(
+                            self,
+                            arg,
+                            arg_type,
+                            arg_hint,
+                            dtype,
+                            bool_bytes,
+                            import_bits,
+                            all_components,
+                            rows_convert_alike,
+                        ):
+                            return
+
+                        self_type = type(self)
+                        if arg_hint is self_type._wp_generic_type_hint_ and type_generic_equal(arg, self):
+                            # Same type parameters under another name, such as
+                            # `wp.handle` and `wp.uint64`, in a single column
+                            # of several rows, which isn't converted above.
+                            if copies_bytes and arg_type._type_ is self_type._type_:
+                                _array_buffer(self, 0).cast("B")[:] = _array_buffer(arg, 0).cast("B")
+                            else:
+                                # A bool, or a subclass that stores other ctypes
+                                # values.
+                                _array_setitem(self, all_components, _array_getitem(arg, all_components))
+                            return
+
+                    if hasattr(arg, "__len__"):
+                        # try to copy from expanded sequence, e.g. [[1, 0], [0, 1]]
+                        self.__init__(*arg)
+                    else:
+                        # Set all elements to the same value.
+                        if is_bit_converted:
+                            arg = import_bits(arg)
+                        _array_setitem(self, all_components, (arg,) * n_components)
+                    return
+
+            if num_args == n_components:
+                # Set all scalar elements.
+                if is_bit_converted:
+                    args = tuple(map(import_bits, args))
+                _array_setitem(self, all_components, args)
+            elif num_args == n_rows:
+                for row in args:
+                    row_type = type(row)
+                    if (row_type is not tuple and row_type is not list) or len(row) != n_cols:
+                        break
+                else:
+                    # Rows of scalars: set all the elements at once.
+                    values = _chain_rows(args)
+                    if is_bit_converted:
+                        values = map(import_bits, values)
+                    _array_setitem(self, all_components, tuple(values))
+                    return
+
+                for row in args:
+                    if type_is_vector(row):
+                        # row vectors
+                        raise TypeError(
+                            "Passing vectors to `wp.matrix()` isn't supported, use `wp.matrix_from_rows()` or `wp.matrix_from_cols()` instead."
+                        )
 
                 for i, row in enumerate(args):
-                    if not hasattr(row, "__len__") or len(row) != self._shape_[1]:
+                    if not hasattr(row, "__len__") or len(row) != n_cols:
                         raise TypeError(
-                            f"Invalid argument in matrix constructor, expected row of length {self._shape_[1]}, got {row}"
+                            f"Invalid argument in matrix constructor, expected row of length {n_cols}, got {row}"
                         )
-                    offset = i * self._shape_[1]
-                    for j in range(self._shape_[1]):
-                        super().__setitem__(offset + j, mat_t.scalar_import(row[j]))
-            else:
+                    offset = i * n_cols
+                    if is_bit_converted:
+                        # Only after the length check, which works before
+                        # `wp.init()`.
+                        for j in range(n_cols):
+                            _array_setitem(self, offset + j, import_bits(row[j]))
+                        continue
+                    try:
+                        _array_setitem(self, slice(offset, offset + n_cols), row)
+                    except (TypeError, ValueError):
+                        # ctypes doesn't take every indexable object as a sequence,
+                        # such as a `dict` or a Torch tensor. Read `row[j]` instead,
+                        # which also raises the same error as before for an invalid
+                        # component.
+                        for j in range(n_cols):
+                            _array_setitem(self, offset + j, row[j])
+            elif num_args != 0:
+                # An empty sequence leaves the storage zeroed.
                 raise ValueError(
-                    f"Invalid number of arguments in matrix constructor, expected {self._length_} elements, got {num_args}"
+                    f"Invalid number of arguments in matrix constructor, expected {n_components} elements, got {num_args}"
                 )
 
         def __len__(self):
@@ -1514,7 +2191,7 @@ def matrix(shape, dtype):
                     col = key[1] + self._shape_[1] if key[1] < 0 else key[1]
 
                     if warp.config.legacy_scalar_return_types:
-                        # Legacy path before addressing GH-905.
+                        # Pre-1.12 behavior: return a Python built-in scalar for every dtype.
                         return mat_t.scalar_export(super().__getitem__(row * self._shape_[1] + col))
 
                     value = mat_t.scalar_export(super().__getitem__(row * self._shape_[1] + col))
@@ -1671,6 +2348,20 @@ def matrix(shape, dtype):
             else:
                 raise RuntimeError("NULL pointer exception")
 
+    n_components = mat_t._length_
+    n_rows, n_cols = mat_t._shape_
+    all_components = slice(0, n_components)
+    storage_shape = mat_t._shape_
+    flat_shape = (n_components,)
+    # Whether unpacking a matrix or a 2D array of this shape gives rows that
+    # convert like its components. A single column of several rows doesn't: each
+    # row then stands for one component.
+    rows_convert_alike = n_cols > 1 or n_rows == 1
+    storage_np_dtype = _composite_storage_np_dtype(dtype, mat_t._type_)
+    # See `vector()`.
+    copies_bytes = dtype is not bool
+    bool_bytes = _BOOL_BYTES if dtype is bool else None
+
     return mat_t
 
 
@@ -1819,18 +2510,29 @@ class quatd(quaternion(dtype=float64)):
 def transformation(dtype=Any):
     """Create a rigid-body transformation type with the given data type."""
 
-    class transform_t(vector(length=7, dtype=dtype)):
+    base_type = vector(length=7, dtype=dtype)
+    # `__init__()` reads these as closure variables, which are cheaper than
+    # attribute lookups on `self` and than `super()`.
+    base_init = base_type.__init__
+    all_components = slice(0, 7)
+    default_p = (0.0, 0.0, 0.0)
+    default_q = (0.0, 0.0, 0.0, 1.0)
+    # Whether the storage takes Python floats as-is, which the shortcuts of
+    # `__init__()` rely on.
+    stores_floats = base_type._type_ in (ctypes.c_float, ctypes.c_double) and not base_type._wp_is_bit_converted_
+
+    class transform_t(base_type):
         _wp_init_from_components_sig_ = inspect.Signature(
             (
                 inspect.Parameter(
                     "p",
                     inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    default=(0.0, 0.0, 0.0),
+                    default=default_p,
                 ),
                 inspect.Parameter(
                     "q",
                     inspect.Parameter.POSITIONAL_OR_KEYWORD,
-                    default=(0.0, 0.0, 0.0, 1.0),
+                    default=default_q,
                 ),
             ),
         )
@@ -1843,49 +2545,58 @@ def transformation(dtype=Any):
         def __init__(self, *args, **kwargs):
             arg_len = len(args)
             if kwargs:
-                # Only the keyword forms need the original "from components"
-                # signature to be resolved, which is also what reports
-                # unexpected keyword arguments.
-                if arg_len > 2:
-                    # Binding everything at once would report the positional
-                    # count first and hide an unexpected keyword behind it, so
-                    # the keywords are checked on their own.
-                    self._wp_init_from_components_sig_.bind_partial(**kwargs)
-                bound_args = self._wp_init_from_components_sig_.bind(*args, **kwargs)
-                bound_args.apply_defaults()
-                p, q = bound_args.args
-            elif arg_len > 2:
-                # Fallback to the vector's constructor.
-                super().__init__(*args)
-                return
+                num_kwargs = len(kwargs)
+                if arg_len == 0 and num_kwargs == ("p" in kwargs) + ("q" in kwargs):
+                    p = kwargs.get("p", default_p)
+                    q = kwargs.get("q", default_q)
+                elif arg_len == 1 and num_kwargs == 1 and "q" in kwargs:
+                    p = args[0]
+                    q = kwargs["q"]
+                else:
+                    # Anything else is invalid, or too unusual for a shortcut.
+                    # Resolving the original "from components" signature
+                    # handles both, and reports unexpected keyword arguments.
+                    if arg_len > 2:
+                        # Binding everything at once would report the positional
+                        # count first and hide an unexpected keyword behind it, so
+                        # the keywords are checked on their own.
+                        self._wp_init_from_components_sig_.bind_partial(**kwargs)
+                    bound_args = self._wp_init_from_components_sig_.bind(*args, **kwargs)
+                    bound_args.apply_defaults()
+                    p, q = bound_args.args
+            elif arg_len == 2:
+                # For backward compatibility, the two positional arguments
+                # initialize the `p` and `q` components separately.
+                p, q = args
             elif arg_len == 0:
                 # Initialize to the identity.
-                super().__init__()
-                self[6] = 1.0
+                if stores_floats:
+                    _array_setitem(self, 6, 1.0)
+                else:
+                    self[6] = 1.0
                 return
             elif arg_len == 1:
                 value = args[0]
+                if type(value) is type(self):
+                    # Copy constructor: identical types on both sides, so the
+                    # storage can be copied as-is.
+                    _array_buffer(self, 0).cast("B")[:] = _array_buffer(value, 0).cast("B")
+                    return
                 if is_float(value) or is_int(value):
                     # Initialize from a single scalar.
-                    super().__init__(value)
+                    base_init(self, value)
                     return
                 if getattr(value, "_wp_generic_type_str_", None) == self._wp_generic_type_str_:
-                    # Copy constructor.
-                    if type(value) is type(self):
-                        # Identical types on both sides, so the storage can be
-                        # copied as-is.
-                        ctypes.memmove(self, value, ctypes.sizeof(self))
-                    else:
-                        # Anything else, such as another dtype, goes through the
-                        # vector's constructor to convert each component.
-                        super().__init__(*value)
+                    # Copy constructor from another transformation type, such
+                    # as another dtype: the vector's constructor converts it.
+                    base_init(self, value)
                     return
                 if not hasattr(value, "__len__"):
                     # Fallback to the vector's constructor to fill all the
                     # components with a single value, like the other vector
                     # types do.
                     try:
-                        super().__init__(value)
+                        base_init(self, value)
                     except (TypeError, ctypes.ArgumentError):
                         raise TypeError(
                             "Invalid argument in transformation constructor: "
@@ -1894,18 +2605,34 @@ def transformation(dtype=Any):
                     return
 
                 # A lone sequence initializes `p`, leaving `q` to its default.
-                p, q = value, self._wp_init_from_components_sig_.parameters["q"].default
+                p, q = value, default_q
             else:
-                # For backward compatibility, the two positional arguments
-                # initialize the `p` and `q` components separately.
-                p, q = args
+                # Fallback to the vector's constructor.
+                if arg_len == 7 and stores_floats:
+                    _array_setitem(self, all_components, args)
+                else:
+                    base_init(self, *args)
+                return
+
+            if stores_floats:
+                # Write both components at once when their values can be read
+                # without unpacking them.
+                p_values = _read_components(p, 3)
+                if p_values is not None:
+                    q_values = _read_components(q, 4)
+                    if q_values is not None:
+                        try:
+                            _array_setitem(self, all_components, (*p_values, *q_values))
+                            return
+                        except Exception:
+                            # The assignments below raise the error to report.
+                            pass
 
             # Even if the arguments match the original "from components"
             # signature, we still need to make sure that they represent
             # sequences that can be unpacked.
             if hasattr(p, "__len__") and hasattr(q, "__len__"):
                 # Initialize from the `p` and `q` components.
-                super().__init__()
                 self[0:3] = p
                 self[3:7] = q
                 return
@@ -2565,6 +3292,30 @@ class shape_t(ctypes.Structure):
         pass
 
 
+# Writes a descriptor's dimensions and byte strides as signed 32-bit integers, zeroing the unused
+# dimensions and raising struct.error when a value doesn't fit. Indexed by the number of dimensions.
+_ARRAY_DESCRIPTOR_FORMATS = tuple(
+    struct.Struct(f"={ndim}i{(ARRAY_MAX_DIMS - ndim) * 4}x{ndim}i") for ndim in range(ARRAY_MAX_DIMS + 1)
+)
+
+
+def _array_descriptor_range_error(shape, strides) -> ValueError | None:
+    """Return the error for the first dimension or stride that doesn't fit in a signed 32-bit integer, if any."""
+    try:
+        check_array_shape(shape)
+    except ValueError as error:
+        return error
+
+    for i, stride in enumerate(strides):
+        if not -(2**31) <= stride < 2**31:
+            return ValueError(
+                "Array byte strides must fit in a signed 32-bit integer to be passed to native code, "
+                f"got {stride} bytes in dimension {i}."
+            )
+
+    return None
+
+
 class array_t(ctypes.Structure):
     _fields_ = (
         ("data", ctypes.c_uint64),
@@ -2580,9 +3331,29 @@ class array_t(ctypes.Structure):
         self.grad = grad
         self.ndim = ndim
         self.flags = flags
-        for i in range(ndim):
-            self.shape[i] = shape[i]
-            self.strides[i] = strides[i]
+        shape = shape[:ndim]
+        strides = strides[:ndim]
+
+        # ctypes silently wraps out-of-range values, which would make kernels address the wrong memory,
+        # so write the dimensions and strides through struct, which rejects values that don't fit.
+        try:
+            _ARRAY_DESCRIPTOR_FORMATS[ndim].pack_into(self, _ARRAY_DESCRIPTOR_SHAPE_OFFSET, *shape, *strides)
+        except struct.error:
+            # A stride on a dimension of size 1, or in an empty array, only ever multiplies index 0,
+            # so don't reject it. Store its low 32 bits, as ctypes would: native code may compare
+            # it against a dense layout that it computes in 32 bits.
+            empty = 0 in shape
+            strides = tuple(
+                (stride + 2**31) % 2**32 - 2**31 if empty or dim_size == 1 else stride
+                for dim_size, stride in zip(shape, strides, strict=False)
+            )
+            try:
+                _ARRAY_DESCRIPTOR_FORMATS[ndim].pack_into(self, _ARRAY_DESCRIPTOR_SHAPE_OFFSET, *shape, *strides)
+            except struct.error:
+                error = _array_descriptor_range_error(shape, strides)
+                if error is None:
+                    raise
+                raise error from None
 
     # structured type description used when array_t is packed in a struct and shared via numpy structured array.
     @classmethod
@@ -2593,6 +3364,9 @@ class array_t(ctypes.Structure):
     def numpy_value(self):
         return (self.data, self.grad, list(self.shape), list(self.strides), self.ndim, self.flags)
 
+
+# _ARRAY_DESCRIPTOR_FORMATS writes the shape and then the strides, which follow it in array_t
+_ARRAY_DESCRIPTOR_SHAPE_OFFSET = array_t.shape.offset
 
 # NOTE: must match array_t._fields_
 array_t._numpy_dtype_ = {
@@ -2687,7 +3461,7 @@ def type_ctype(dtype):
         return ctypes.c_float
     elif dtype is int:
         return ctypes.c_int32
-    elif dtype is bool:
+    elif dtype is builtins.bool:
         return ctypes.c_bool
     elif issubclass(dtype, (ctypes.Array, ctypes.Structure)):
         return dtype
@@ -2946,7 +3720,7 @@ _native_value_types: set[type] = set()
 
 
 def is_native_type(t: Any) -> builtins.bool:
-    """Return whether ``t`` is a native value type registered through ``warp.build_experimental``."""
+    """Return whether ``t`` is a native value type registered through ``warp.experimental.build``."""
     return isinstance(t, type) and t in _native_value_types
 
 
@@ -2963,16 +3737,6 @@ def type_is_struct(t: Any) -> builtins.bool:
 def type_is_array(t: Any) -> builtins.bool:
     """Return ``True`` if the type is one of the Warp array types."""
     return t in array_types
-
-
-def type_is_tuple(t: Any) -> builtins.bool:
-    """Return ``True`` if the type is a Warp tuple type."""
-    return t is tuple_t
-
-
-def type_is_slice(t: Any) -> builtins.bool:
-    """Return ``True`` if the type is a Warp slice type."""
-    return t is slice_t
 
 
 def is_int(x: Any) -> builtins.bool:
@@ -3095,7 +3859,7 @@ def scalars_equal_generic(a, b, match_generic=True):
         if a is Float and b is Float:
             return True
 
-    # handle and uint64 are interchangeable (handle is a semantic alias for uint64)
+    # Preserve legacy uint64 object IDs while handle identifies resource references.
     if (a is handle and b is uint64) or (a is uint64 and b is handle):
         return True
 
@@ -3279,6 +4043,9 @@ def array_ctype_from_interface(interface: dict, dtype=None, owner=None):
     shape = interface.get("shape")
     strides = interface.get("strides")
     typestr = interface.get("typestr")
+
+    # the descriptor only rejects dimensions that don't fit in 32 bits, so also reject negative ones like wp.array()
+    check_array_shape(shape)
 
     element_dtype = dtype_from_numpy(np.dtype(typestr))
 
@@ -3468,6 +4235,7 @@ class array(Array[DType, NDim]):
         instance._memory_kind = None
         return instance
 
+    @suppress_warp_function
     def __init__(
         self,
         data: list | tuple | np.ndarray | None = None,
@@ -3759,11 +4527,25 @@ class array(Array[DType, NDim]):
             self._ref = data
             return
 
+        # Whether to convert the composite values in the data before NumPy reads it: always
+        # before Python 3.12, where NumPy would read float16 and bfloat16 ones as their stored
+        # bits, and from then on only for sequences of them, which get copied in a single pass.
+        if isinstance(data, np.ndarray):
+            convert_composites = False
+        elif _NUMPY_READS_BIT_CONVERTED_FLOATS and (type(data) is list or type(data) is tuple):
+            # Sequences of composite values start with one, or with a nested sequence.
+            first = data[0] if data else None
+            if isinstance(first, (list, tuple)):
+                first = first[0] if first else None
+            convert_composites = isinstance(first, (ctypes.Array, list, tuple))
+        else:
+            convert_composites = True
+
         # convert input data to ndarray (handles lists, tuples, etc.) and determine dtype
         if dtype is Any:
             # infer dtype from data
             try:
-                arr = np.asarray(data)
+                arr = np.asarray(_convert_composites_to_numpy(data) if convert_composites else data)
             except Exception as e:
                 raise RuntimeError(f"Failed to convert input data to an array: {e}") from e
             dtype = np_dtype_to_warp_type.get(arr.dtype)
@@ -3871,9 +4653,16 @@ class array(Array[DType, NDim]):
                     elif ml_bf16 is not None and isinstance(data, np.ndarray) and data.dtype == ml_bf16:
                         arr = data.view(np.uint16)
                     else:
-                        arr = _np_float32_to_bfloat16_bits(np.asarray(data, dtype=np.float32))
+                        arr = _np_float32_to_bfloat16_bits(
+                            np.asarray(
+                                _convert_composites_to_numpy(data, np.float32) if convert_composites else data,
+                                dtype=np.float32,
+                            )
+                        )
                 else:
-                    arr = np.asarray(data, dtype=npdtype)
+                    arr = np.asarray(
+                        _convert_composites_to_numpy(data, npdtype) if convert_composites else data, dtype=npdtype
+                    )
             except Exception as e:
                 raise RuntimeError(f"Failed to convert input data to an array with type {npdtype}: {e}") from e
 
@@ -3942,15 +4731,29 @@ class array(Array[DType, NDim]):
         else:
             # copy data into a new array
             self._init_new(dtype, shape, None, device, pinned)
-            src = array(
-                ptr=arr.ctypes.data,
-                dtype=dtype,
-                shape=shape,
-                strides=strides,
-                device="cpu",
-                copy=False,
-            )
-            warp.copy(self, src)
+            runtime = warp._src.context.runtime
+            if arr.flags.c_contiguous and runtime._apic_capture is None:
+                # The new array is contiguous too, so copy the bytes directly rather than
+                # through a temporary source array and the general-purpose copy.
+                if self.capacity:
+                    if device.is_cuda:
+                        result = runtime.core.wp_memcpy_h2d(
+                            device.context, self.ptr, arr.ctypes.data, self.capacity, device.stream.cuda_stream
+                        )
+                    else:
+                        result = runtime.core.wp_memcpy_h2h(self.ptr, arr.ctypes.data, self.capacity)
+                    if not result:
+                        raise RuntimeError(f"Warp copy error: {runtime.get_error_string()}")
+            else:
+                src = array(
+                    ptr=arr.ctypes.data,
+                    dtype=dtype,
+                    shape=shape,
+                    strides=strides,
+                    device="cpu",
+                    copy=False,
+                )
+                warp.copy(self, src)
 
     def _init_from_ptr(self, ptr, dtype, shape, strides, capacity, device, pinned, deleter):
         try:
@@ -4080,18 +4883,19 @@ class array(Array[DType, NDim]):
         self.deleter = deleter
         self._allocator = allocator
         self._memory_kind = allocator_memory_kind
-        # Record the originating APIC capture's identity when this allocation is made
-        # under an APIC capture targeting this CUDA device. Such memory is graph-scoped
-        # (its backing is freed when the capture ends) and only *this* capture's
-        # recorded ops regenerate it, so APICapture.track_array marks the region
-        # transient (serialized size-only on save, repopulated on replay). Store the
-        # capture's apic_state -- not a bare is_capturing flag, which outlives its
-        # capture and is also true under non-APIC captures -- so the marker is not
-        # applied to allocations from a different/non-APIC capture or merely first used
-        # here. _init_new is the single device-allocation chokepoint, so this covers the
-        # bare constructor, wp.empty/zeros/full, and auto-allocated gradients.
+        # Only the parent CUDA graph's allocation nodes produce transient APIC
+        # regions. Conditional callbacks allocate persistent backing outside the
+        # graph, so capture_save must snapshot them like pre-capture arrays. Classify
+        # at allocation time: an empty callback array may first be tracked later,
+        # after the parent capture has resumed. Capture IDs are stable across a
+        # graph's pause/resume, including after a conditional body finishes.
         _apic = warp._src.context._get_apic_capture_for_device(device)
-        self._apic_capture_origin = _apic.apic_state if (_apic is not None and device.is_cuda) else None
+        self._apic_capture_origin = None
+        if _apic is not None and device.is_cuda:
+            with device.context_guard:
+                capture_id = warp._src.context.runtime.core.wp_cuda_stream_get_capture_id(device.stream.cuda_stream)
+            if capture_id == _apic._cuda_capture_id:
+                self._apic_capture_origin = _apic.apic_state
 
     def _init_annotation(self, dtype, ndim):
         self.dtype = dtype
@@ -4311,13 +5115,11 @@ class array(Array[DType, NDim]):
 
         for idx, k in enumerate(key):
             if isinstance(k, slice):
-                start, stop, step = k.start, k.stop, k.step
-                if start is None:
-                    start = 0
-                if stop is None:
-                    stop = self.shape[idx]
-                if step is None:
-                    step = 1
+                # operator.index() rejects non-integers, and turns NumPy integers into Python ints,
+                # whose arithmetic can't wrap or overflow
+                start = 0 if k.start is None else operator.index(k.start)
+                stop = self.shape[idx] if k.stop is None else operator.index(k.stop)
+                step = 1 if k.step is None else operator.index(k.step)
                 if step == 0:
                     raise ValueError("slice step cannot be zero")
                 if start < 0:
@@ -4332,11 +5134,12 @@ class array(Array[DType, NDim]):
                 if stop < start:
                     raise RuntimeError(f"Invalid indexing in slice: {start}:{stop}:{step}")
 
+                # cast stride to int, since NumPy integer arithmetic would silently wrap
+                # the new stride or the pointer offset
+                stride = int(self.strides[idx])
                 new_shape.append(-((stop - start) // -step))  # ceil division
-                new_strides.append(self.strides[idx] * step)
-
-                # cast stride to int to avoid Numpy int32 overflow when adding to large pointer addresses
-                ptr_offset += int(self.strides[idx]) * start
+                new_strides.append(stride * step)
+                ptr_offset += stride * start
 
             elif isinstance(k, array):
                 # note: index array properties will be checked during indexedarray construction
@@ -4573,11 +5376,13 @@ class array(Array[DType, NDim]):
             # write-after-read.
             self.mark_init()
             return
-        self._apic_ensure_tracked()
         if self.is_contiguous:
+            self._apic_ensure_tracked()
             # simple memset is usually faster than generic fill
             self.device.memset(self.ptr, 0, self.size * type_size_in_bytes(self.dtype))
         else:
+            # fill_() tracks the array only once its descriptor is built, so a rejected
+            # stride leaves an APIC capture untouched
             self.fill_(0)
         self.mark_init()
 
@@ -4610,8 +5415,6 @@ class array(Array[DType, NDim]):
         """
         if self.size == 0:
             return
-
-        self._apic_ensure_tracked()
 
         # try to convert the given value to the array dtype
         try:
@@ -4653,39 +5456,20 @@ class array(Array[DType, NDim]):
         cvalue_ptr = ctypes.pointer(cvalue)
         cvalue_size = ctypes.sizeof(cvalue)
 
+        if self.is_contiguous:
+            _check_fill_capturable(self.device, cvalue_size)
+        else:
+            _check_fill_capturable(self.device, cvalue_size, self.strides, self.dtype, value)
+        # build the descriptor before tracking, so a rejected stride leaves the capture untouched
+        carr = None if self.is_contiguous else self.__ctype__()
+        self._apic_ensure_tracked()
+
         # prefer using memtile for contiguous arrays, because it should be faster than generic fill
         if self.is_contiguous:
-            # Large multi-byte fills (> WP_FILL_VALUE_INLINE_BYTES_2 = 3968 bytes,
-            # defined in warp/native/warp.cu -- keep the literal below in sync)
-            # take a capturable_tmp_alloc fallback in wp_memtile_device (pause/resume
-            # + device staging) that the APIC byte-stream rebuild cannot reproduce,
-            # so a saved CUDA graph could not replay them. Surface the limitation
-            # instead of recording an unreplayable op. Small fills embed the value
-            # inline in the byte stream and replay fine.
-            apic_capture = warp._src.context._get_apic_capture_for_device(self.device)
-            if (
-                cvalue_size > 3968  # WP_FILL_VALUE_INLINE_BYTES_2 (warp/native/warp.cu)
-                and self.device.is_cuda
-                and apic_capture is not None
-            ):
-                raise NotImplementedError(
-                    "APIC capture does not yet support fill_() with values larger than 3968 bytes on CUDA arrays; "
-                    "use a smaller element type or move the fill outside the capture."
-                )
             self.device.memtile(self.ptr, cvalue_ptr, cvalue_size, self.size)
         else:
-            # The non-contiguous fill path (wp_array_fill_host / wp_array_fill_device)
-            # does not record into the APIC byte stream, so it would silently execute
-            # once at capture time and never replay. Surface the limitation now
-            # instead of producing wrong output at replay. Applies to both CPU
-            # (record-only) and CUDA (record-and-execute) captures.
-            apic_capture = warp._src.context._get_apic_capture_for_device(self.device)
-            if apic_capture is not None:
-                raise NotImplementedError(
-                    "APIC capture does not yet support fill_() on non-contiguous arrays; "
-                    "fill the underlying contiguous array first or move the fill outside the capture."
-                )
-            carr = self.__ctype__()
+            # During an APIC capture on this device, the native fill records an array-fill
+            # operation: record-only on CPU, record-and-execute on CUDA.
             carr_ptr = ctypes.pointer(carr)
 
             if self.device.is_cuda:
@@ -4942,6 +5726,10 @@ class array(Array[DType, NDim]):
                 ai = wp.ones(10, dtype=wp.int32)
                 au = ai.view(wp.uint32)
 
+                # reinterpret legacy object ID storage (illustrative IDs, not valid resources)
+                ids = wp.array([1, 2], dtype=wp.uint64)
+                handles = ids.view(wp.handle)
+
                 # view an array of vec4 as quat or mat22
                 av = wp.ones(10, dtype=wp.vec4)
                 aq = av.view(wp.quat)
@@ -5146,6 +5934,9 @@ class array(Array[DType, NDim]):
         warp._src.context.runtime.core.wp_cuda_ipc_get_mem_handle(self.ptr, ipc_handle_buffer)
 
         return ipc_handle_buffer.raw
+
+
+register_api_method(array, "__init__")
 
 
 # aliases for arrays with small dimensions
@@ -5420,21 +6211,28 @@ class noncontiguous_array_base(Array[DType, NDim]):
         except Exception as e:
             raise ValueError(f"Failed to convert the value to the array data type: {e}") from e
 
-        # The indexed/fabric fill path (wp_array_fill_host / wp_array_fill_device)
-        # does not record into the APIC byte stream yet, so it would silently
-        # execute once at capture time and never replay. Surface the limitation
-        # now instead of producing wrong output at replay.
+        # build the descriptor before tracking, so a rejected stride leaves the capture untouched
+        ctype = self.__ctype__()
+
         apic_capture = warp._src.context._get_apic_capture_for_device(self.device)
         if apic_capture is not None:
-            raise NotImplementedError(
-                "APIC capture does not yet support fill_() on wp.indexedarray / wp.fabricarray; "
-                "fill the underlying contiguous array first or move the fill outside the capture."
-            )
+            # During an APIC capture on this device, the native fill records an indexed
+            # array as an array-fill operation. Fabric buckets are raw pointers outside the
+            # APIC region model, so a Fabric fill would run once at capture time and never
+            # replay. Surface that limitation instead of producing wrong output at replay.
+            if self.type_id != ARRAY_TYPE_INDEXED:
+                raise NotImplementedError(
+                    "APIC capture does not yet support fill_() on wp.fabricarray / wp.indexedfabricarray; "
+                    "fill the underlying contiguous array first or move the fill outside the capture."
+                )
+            _check_fill_capturable(self.device, ctypes.sizeof(cvalue), self.data.strides, self.dtype, value)
+            apic_capture.track_array(self.data)
+            for indices in self.indices:
+                apic_capture.track_array(indices)
 
         cvalue_ptr = ctypes.pointer(cvalue)
         cvalue_size = ctypes.sizeof(cvalue)
 
-        ctype = self.__ctype__()
         ctype_ptr = ctypes.pointer(ctype)
 
         if self.device.is_cuda:
@@ -5443,6 +6241,89 @@ class noncontiguous_array_base(Array[DType, NDim]):
             )
         else:
             warp._src.context.runtime.core.wp_array_fill_host(ctype_ptr, self.type_id, cvalue_ptr, cvalue_size)
+
+
+# Largest fill value, in bytes, that CUDA fills pass to their kernels by value.
+# Must match WP_FILL_VALUE_INLINE_BYTES_2 in warp/native/warp.cu.
+_FILL_VALUE_INLINE_BYTES = 3968
+
+
+def _fill_value_references_memory(dtype, value) -> builtins.bool:
+    """Return whether a fill value holds a non-null array, a non-zero ``wp.handle``, or a texture.
+
+    The value can be a handle itself, or a struct with such fields. Fill records store the
+    value's bytes, which a saved graph doesn't relocate, so a loaded graph would keep the
+    capturing process's pointers and handles.
+
+    Args:
+        dtype: The data type of the filled array.
+        value: The value passed to ``fill_()``.
+    """
+    if dtype is handle:
+        return builtins.bool(dtype._type_(getattr(value, "value", value)).value)
+    if not isinstance(dtype, warp._src.codegen.Struct) or not isinstance(value, dtype.cls):
+        return False
+    cvalue = value.__ctype__()
+    for name, var in dtype.vars.items():
+        if isinstance(var.type, warp._src.codegen.Struct):
+            if _fill_value_references_memory(var.type, getattr(value, name)):
+                return True
+        elif matches_array_class(var.type, array):
+            if getattr(cvalue, name).data:
+                return True
+        elif matches_array_class(var.type, indexedarray):
+            descriptor = getattr(cvalue, name)
+            if descriptor.data.data or any(descriptor.indices):
+                return True
+        elif is_array(var.type):
+            # Fabric arrays hold bucket pointers.
+            if getattr(value, name) is not None:
+                return True
+        elif var.type is handle:
+            if getattr(cvalue, name):
+                return True
+        elif warp._src.codegen._is_texture_type(var.type):
+            if getattr(cvalue, name).tex:
+                return True
+    return False
+
+
+def _check_fill_capturable(
+    device, value_size: int, strides: Sequence[int] = (), dtype: type | None = None, value: Any = None
+) -> None:
+    """Raise :exc:`NotImplementedError` if an APIC capture on ``device`` cannot record a fill.
+
+    A CUDA fill of a larger value stages it through ``capturable_tmp_alloc`` (pause/resume
+    plus device staging), which the APIC byte-stream rebuild cannot reproduce, so a saved
+    graph could not replay it. Smaller values are embedded in the byte stream. Strided and
+    indexed fills record their layout with non-negative strides only, and their value only
+    if it holds no array, non-zero handle, or texture, which a saved graph would not relocate.
+
+    Args:
+        device: The device of the filled array.
+        value_size: Size of the fill value in bytes.
+        strides: Byte strides of the filled memory, empty for a contiguous fill.
+        dtype: Data type of a strided or indexed fill, ``None`` for a contiguous fill.
+        value: Value of a strided or indexed fill, ``None`` for a contiguous fill.
+    """
+    if warp._src.context._get_apic_capture_for_device(device) is None:
+        return
+    if any(stride < 0 for stride in strides):
+        raise NotImplementedError(
+            "APIC capture does not yet support fill_() on arrays with negative strides; "
+            "move the fill outside the capture."
+        )
+    if _fill_value_references_memory(dtype, value):
+        raise NotImplementedError(
+            "APIC capture does not yet support fill_() on strided or indexed arrays with values that hold "
+            "arrays, non-zero wp.handle values, or textures; write the values with a kernel or move the fill "
+            "outside the capture."
+        )
+    if device.is_cuda and value_size > _FILL_VALUE_INLINE_BYTES:
+        raise NotImplementedError(
+            f"APIC capture does not yet support fill_() with values larger than {_FILL_VALUE_INLINE_BYTES} bytes "
+            "on CUDA arrays; use a smaller element type or move the fill outside the capture."
+        )
 
 
 # helper to check index array properties
@@ -6120,7 +7001,8 @@ class Bvh:
         Depending on which device the input bounds live, it can be either a CPU tree or a GPU tree.
 
         Attributes:
-            id: Unique identifier for this BVH object, can be passed to kernels.
+            id: Object ID to pass to kernel parameters and struct fields of type :class:`warp.handle`.
+              Keep this BVH alive while its ID is in use.
             device: Device this object lives on, all buffers must live on the same device.
 
         Args:
@@ -6198,6 +7080,10 @@ class Bvh:
             For grouped BVHs built with ``"sah"`` or ``"median"``, the traversal depth limit applies separately
             to each group subtree. Start queries at the desired group's root to stay within this limit.
             Traversal from the global root is not guaranteed to fit the query stack for deep grouped trees.
+
+        Raises:
+            NotImplementedError: If called during CPU graph capture, which cannot record the build. Build the BVH
+                before capture and update it with :meth:`refit` or :meth:`rebuild` instead.
         """
         if len(lowers) != len(uppers):
             raise RuntimeError("The same number of lower and upper bounds must be provided")
@@ -6218,6 +7104,8 @@ class Bvh:
                 raise RuntimeError("groups must live on the same device as lowers/uppers")
             if len(groups) != len(lowers):
                 raise RuntimeError("groups must have the same length as lowers/uppers")
+
+        warp._src.context._raise_if_cpu_capturing(lowers.device, "wp.Bvh()")
 
         self.device = lowers.device
         self.lowers = lowers
@@ -6403,6 +7291,7 @@ class Mesh:
     def __new__(cls, *args, **kwargs):
         instance = super().__new__(cls)
         instance.id = None
+        instance._capture_retained_arrays = []
         return instance
 
     def __init__(
@@ -6418,7 +7307,8 @@ class Mesh:
         """Class representing a triangle mesh.
 
         Attributes:
-            id: Unique identifier for this mesh object, can be passed to kernels.
+            id: Object ID to pass to kernel parameters and struct fields of type :class:`warp.handle`.
+              Keep this mesh alive while its ID is in use.
             device: Device this object lives on, all buffers must live on the same device.
 
         Args:
@@ -6439,9 +7329,15 @@ class Mesh:
               value based on the ``bvh_constructor`` will be used.
             groups: Optional array of triangle group indices of data type :class:`warp.int32`.
               Should be a 1D array with shape ``(num_tris)``.
+
+        Raises:
+            NotImplementedError: If called during CPU graph capture, which cannot record the build. Build the mesh
+              before capture and update it with :meth:`refit` or by assigning :attr:`points` instead.
         """
         if points.device != indices.device:
             raise RuntimeError("Mesh points and indices must live on the same device")
+
+        warp._src.context._raise_if_cpu_capturing(points.device, "wp.Mesh()")
 
         if points.dtype != vec3 or not points.is_contiguous:
             raise RuntimeError("Mesh points should be a contiguous array of type wp.vec3")
@@ -6466,7 +7362,7 @@ class Mesh:
         self.device = points.device
         self._points = points
         self._velocities = velocities
-        self.indices = indices
+        self._indices = indices
         self.groups = groups
         self.support_winding_number = support_winding_number
         """Whether the mesh was built with the data structures that
@@ -6548,9 +7444,15 @@ class Mesh:
             pass
 
     def refit(self):
-        """Refit the BVH to points.
+        """Refit the BVH to the current vertex positions and triangle indices.
 
-        This should be called after users modify the ``points`` data.
+        Call after modifying vertex positions or triangle indices in place. The
+        number of vertices and triangles must stay fixed.
+
+        Note:
+            Under a CPU graph capture the refit is recorded and re-run on replay against the
+            current ``points``. Such a graph is replay-only and cannot be serialized
+            with :func:`warp.capture_save`.
         """
 
         if self.device.is_cpu:
@@ -6560,6 +7462,58 @@ class Mesh:
                 raise RuntimeError(f"Failed to refit mesh: {self.runtime.get_error_string()}")
             self.runtime.verify_cuda_device(self.device)
 
+    def _retain_assigned_arrays(self, current, new):
+        """Keep the arrays an assignment swaps alive while the native mesh can still read them.
+
+        Under CPU graph capture, an assignment takes effect only at replay. Until then the native mesh keeps reading
+        ``current``; each replay repoints it to ``new``, and it keeps reading ``new`` after the graph is destroyed,
+        even if an eager assignment came in between. The graph keeps both arrays alive for its lifetime, and the
+        mesh keeps them until :meth:`_release_unread_arrays` finds that neither can be read anymore.
+        """
+        apic_capture = warp._src.context._get_apic_capture_for_device(self.device)
+        if apic_capture is None:
+            return
+
+        capture_ref = weakref.ref(apic_capture)
+        for arr in (current, new):
+            apic_capture.track_array(arr)
+            apic_capture.track_array(arr.grad)
+            self._capture_retained_arrays.append((capture_ref, arr))
+
+    def _release_unread_arrays(self):
+        """Release the arrays kept by :meth:`_retain_assigned_arrays` that the native mesh can no longer read.
+
+        An array stays readable while its graph is alive, since a replay can repoint the mesh to it, and while the
+        native mesh points at it.
+        """
+        read_ptrs = (
+            self.runtime.core.wp_mesh_get_points_ptr_host(self.id),
+            self.runtime.core.wp_mesh_get_velocities_ptr_host(self.id),
+        )
+        self._capture_retained_arrays = [
+            (capture_ref, arr)
+            for capture_ref, arr in self._capture_retained_arrays
+            if capture_ref() is not None or arr.ptr in read_ptrs
+        ]
+
+    @property
+    def indices(self):
+        """The mesh's original flattened array of ``int32`` triangle indices.
+
+        This property is read-only, because the mesh keeps reading the array it was
+        constructed with. Modify the array in place and call :meth:`refit` before
+        querying. The array's shape must remain unchanged. Construct a new mesh to
+        use a different index array.
+        """
+        return self._indices
+
+    @indices.setter
+    def indices(self, value):
+        raise AttributeError(
+            "Mesh.indices is read-only because the mesh keeps reading the array it was constructed with. "
+            "Edit that array in place and call refit(), or construct a new Mesh."
+        )
+
     @property
     def points(self):
         """The array of mesh's vertex positions of type :class:`warp.vec3`.
@@ -6568,6 +7522,10 @@ class Mesh:
         but :meth:`refit` must be called manually after such modifications. Alternatively, assigning a new array
         to this property is also supported. The new array must have the same shape as the original, and once assigned,
         The :class:`Mesh` will automatically perform a refit operation based on the new vertex positions.
+
+        Under a CPU graph capture, an assignment is recorded and applied on each replay, in capture order, followed by
+        the refit. The property returns the new array immediately, but kernels see it only once the graph is
+        launched. Such a graph is replay-only and cannot be serialized with :func:`warp.capture_save`.
         """
         return self._points
 
@@ -6585,9 +7543,12 @@ class Mesh:
                 f"new points' shape is {points_new.shape}, while the old points' shape is {self._points.shape}."
             )
 
+        if self.device.is_cpu:
+            self._retain_assigned_arrays(self._points, points_new)
         self._points = points_new
         if self.device.is_cpu:
             self.runtime.core.wp_mesh_set_points_host(self.id, points_new.__ctype__())
+            self._release_unread_arrays()
         else:
             if not self.runtime.core.wp_mesh_set_points_device(self.id, points_new.__ctype__()):
                 raise RuntimeError(f"Failed to set mesh points: {self.runtime.get_error_string()}")
@@ -6599,6 +7560,10 @@ class Mesh:
 
         This is a property with a custom setter method. Users can modify the velocities in-place,
         or assign a new array to this property. No refitting is needed for changing velocities.
+
+        Under a CPU graph capture, an assignment is recorded and applied on each replay, in capture order. The property
+        returns the new array immediately, but kernels see it only once the graph is launched. Such a graph is
+        replay-only and cannot be serialized with :func:`warp.capture_save`.
         """
         return self._velocities
 
@@ -6616,9 +7581,12 @@ class Mesh:
                 f"new points' shape is {velocities_new.shape}, while the old points' shape is {self._velocities.shape}."
             )
 
+        if self.device.is_cpu:
+            self._retain_assigned_arrays(self._velocities, velocities_new)
         self._velocities = velocities_new
         if self.device.is_cpu:
             self.runtime.core.wp_mesh_set_velocities_host(self.id, velocities_new.__ctype__())
+            self._release_unread_arrays()
         else:
             self.runtime.core.wp_mesh_set_velocities_device(self.id, velocities_new.__ctype__())
             self.runtime.verify_cuda_device(self.device)
@@ -6627,6 +7595,7 @@ class Mesh:
 # Must match wp_volume_validation_result in warp/native/warp.h.
 _VOLUME_VALIDATION_SUCCESS = 1
 _VOLUME_VALIDATION_UNSUPPORTED_LAYOUT = 2
+_VOLUME_VALIDATION_INDEX_LIMIT_EXCEEDED = 3
 
 
 class Volume:
@@ -6676,6 +7645,10 @@ class Volume:
 
     def __init__(self, data: array, copy: builtins.bool = True):
         """Class representing a sparse grid.
+
+        Attributes:
+            id: Object ID to pass to kernel parameters and struct fields of type :class:`warp.handle`.
+              Keep this volume alive while its ID is in use.
 
         Args:
             data: Array of bytes representing the volume in NanoVDB format.
@@ -6748,6 +7721,11 @@ class Volume:
                 a new array will be allocated. ``out`` must be a contiguous array
                 of ``tile_count`` ``vec3i`` or ``tile_count x 3`` ``int32``
                 on the same device as this volume.
+
+        Note:
+            Under a CPU graph capture the query is recorded and re-run on replay, so ``out`` receives the
+            coordinates of the topology at replay time, including that of a rebuild recorded earlier in the
+            capture. Such a graph is replay-only and cannot be serialized with :func:`warp.capture_save`.
         """
 
         if self.id == 0:
@@ -6764,6 +7742,7 @@ class Volume:
             )
 
         if self.device.is_cpu:
+            self._track_capture_arrays(out)
             self.runtime.core.wp_volume_get_tiles_host(self.id, out.ptr)
         else:
             self.runtime.core.wp_volume_get_tiles_device(self.id, out.ptr)
@@ -6771,7 +7750,15 @@ class Volume:
         return out
 
     def get_voxel_count(self) -> int:
-        """Return the total number of allocated voxels for this volume"""
+        """Return the number of allocated voxel slots.
+
+        For rebuildable volumes, this returns the reserved voxel capacity.
+        Use :meth:`get_active_stats` to query the current topology.
+
+        The allocation count can exceed the ``2**31 - 1`` indexable voxels
+        supported by :func:`warp.volume_voxel_count` and
+        :func:`warp.volume_lookup_index`.
+        """
 
         voxel_count, tile_count = (
             ctypes.c_uint64(0),
@@ -6814,6 +7801,11 @@ class Volume:
             out: If provided, use the `out` array to store the voxel coordinates, otherwise
                 a new array will be allocated. `out` must be a contiguous array of ``voxel_count`` ``vec3i`` or ``voxel_count x 3`` ``int32``
                 on the same device as this volume.
+
+        Note:
+            Under a CPU graph capture the query is recorded and re-run on replay, so ``out`` receives the
+            coordinates of the topology at replay time, including that of a rebuild recorded earlier in the
+            capture. Such a graph is replay-only and cannot be serialized with :func:`warp.capture_save`.
         """
 
         if self.id == 0:
@@ -6830,6 +7822,7 @@ class Volume:
             )
 
         if self.device.is_cpu:
+            self._track_capture_arrays(out)
             self.runtime.core.wp_volume_get_voxels_host(self.id, out.ptr)
         else:
             self.runtime.core.wp_volume_get_voxels_device(self.id, out.ptr)
@@ -7114,6 +8107,8 @@ class Volume:
         )
         if validation_result == _VOLUME_VALIDATION_UNSUPPORTED_LAYOUT:
             raise RuntimeError("Unsupported NanoVDB tree layout")
+        if validation_result == _VOLUME_VALIDATION_INDEX_LIMIT_EXCEEDED:
+            raise RuntimeError("NanoVDB index grid exceeds Warp's limit of 2**31 - 1 indexable voxels")
         if validation_result != _VOLUME_VALIDATION_SUCCESS:
             raise RuntimeError("Invalid NanoVDB grid structure")
 
@@ -7158,7 +8153,7 @@ class Volume:
                 ("nodeCount", ctypes.c_uint32 * 4),
                 ("tileCount", ctypes.c_uint32 * 3),
                 ("codec", ctypes.c_uint16),
-                ("padding", ctypes.c_uint16),
+                ("blindDataCount", ctypes.c_uint16),
                 ("version", ctypes.c_uint32),
             )
 
@@ -7235,6 +8230,7 @@ class Volume:
             file_meta_data.voxelSize = grid_data.voxelSize
             file_meta_data.nameSize = len(grid_data.gridName) + 1  # including the closing 0x0
             file_meta_data.codec = codec_int
+            file_meta_data.blindDataCount = grid_data.blindMetadataCount
             file_meta_data.version = NVDB_VERSION
 
             grid_data_offset += file_meta_data.gridSize
@@ -7524,6 +8520,13 @@ class Volume:
         translation_buf = (ctypes.c_float * 3)(translation[0], translation[1], translation[2])
         return transform_buf, translation_buf
 
+    def _track_capture_arrays(self, *arrays):
+        """Keep the arrays a CPU graph records for this volume alive for the graph's lifetime."""
+        apic_capture = warp._src.context._get_apic_capture_for_device(self.device)
+        if apic_capture is not None:
+            for arr in arrays:
+                apic_capture.track_array(arr)
+
     def _grid_transform_buffers(self):
         grid_info = self.get_grid_info()
         return Volume._fill_transform_buffers(None, grid_info.translation, grid_info.transform_matrix)
@@ -7592,9 +8595,17 @@ class Volume:
         reserved capacities and :meth:`get_active_stats` to inspect the current active topology.
 
         Rebuildable CUDA volumes can be allocated during CUDA graph capture when CUDA memory-pool allocation is
-        supported and enabled. Exact, non-rebuildable volume allocation is not graph-capture safe because determining
-        the exact topology size requires device synchronization. Active-topology queries such as
-        :meth:`get_active_stats` must also be performed outside graph capture.
+        supported and enabled. Rebuildable CPU volumes can be allocated during CPU graph capture: the storage is
+        reserved at capture time, and the topology is built from the points on every replay. Exact, non-rebuildable
+        volume allocation is not graph-capture safe because determining the exact topology size requires device
+        synchronization. Active-topology queries such as :meth:`get_active_stats` must also be performed outside
+        graph capture.
+
+        Unspecified capacities use conservative sparse-grid defaults: ``max_tiles`` defaults to the number of points,
+        and each internal node capacity defaults to the capacity of the level below it, because arbitrary tile points
+        can place each tile in its own lower and upper node. This reserves about 300 KB per point for scalar grids,
+        mostly for upper nodes, and about 1.2 MB per point for ``vec4d`` grids. Points that are close together need far
+        fewer nodes: pass tighter capacities explicitly to reduce memory use.
 
         Args:
             tile_points (:class:`warp.array`): Array of positions that define the tiles to be allocated.
@@ -7613,11 +8624,12 @@ class Volume:
               If ``None``, deduced from ``voxel_size``.
             rebuildable: Whether to allocate persistent capacity for rebuilds.
             max_tiles: Maximum number of NanoVDB leaf nodes reserved for rebuilds. Supplying this makes the
-              volume rebuildable. Each tile can contain up to 512 voxels.
+              volume rebuildable. Each tile can contain up to 512 voxels. Defaults to the number of points,
+              including masked points.
             max_lower_nodes: Maximum number of lower internal nodes reserved for rebuilds. Supplying this makes
-              the volume rebuildable.
+              the volume rebuildable. Defaults to ``max_tiles``.
             max_upper_nodes: Maximum number of upper internal nodes reserved for rebuilds. Supplying this makes
-              the volume rebuildable.
+              the volume rebuildable. Defaults to ``max_lower_nodes``.
             status: Optional one-element ``uint32`` array receiving ``Volume.REBUILD_*`` status flags from the
               initial build. ``Volume.REBUILD_SUCCESS`` means the requested topology fit in the reserved capacity.
             point_mask: Optional ``int32`` array with one entry per point. Points with a zero mask value are ignored.
@@ -7626,10 +8638,12 @@ class Volume:
         Raises:
             RuntimeError: If ``tile_points``, ``point_mask``, or ``status`` is not a contiguous array of the
                 required type and shape.
-            RuntimeError: If :class:`Volume` creation fails.
+            RuntimeError: If :class:`Volume` creation fails, for example because the reserved storage can't be
+                allocated.
             ValueError: If neither ``voxel_size`` nor ``transform`` is provided.
             ValueError: If both ``voxel_size`` and ``transform`` are provided.
             ValueError: If a rebuild capacity is not positive or does not fit in ``uint32``.
+            NotImplementedError: If a non-rebuildable volume is allocated during CPU graph capture.
 
         """
         device = warp.get_device(device)
@@ -7647,6 +8661,8 @@ class Volume:
 
         transform_buf, translation_buf = Volume._fill_transform_buffers(voxel_size, translation, transform)
         rebuildable = rebuildable or max_tiles is not None or max_lower_nodes is not None or max_upper_nodes is not None
+        if not rebuildable:
+            warp._src.context._raise_if_cpu_capturing(device, "wp.Volume.allocate_by_tiles() without rebuild capacity")
         status = _volume_rebuild_status_array(status, device) if rebuildable and status is not None else None
         max_tiles_c = _volume_rebuild_capacity(max_tiles, tile_points.shape[0], "max_tiles") if rebuildable else 0
         max_lower_nodes_c = (
@@ -7658,6 +8674,10 @@ class Volume:
         status_ptr = ctypes.c_void_p(status.ptr) if status is not None else ctypes.c_void_p(0)
         point_mask = _volume_point_mask_array(point_mask, tile_points.shape[0], device)
         point_mask_ptr = ctypes.c_void_p(0 if point_mask is None else point_mask.ptr)
+
+        if rebuildable and device.is_cpu:
+            # Under CPU graph capture, the native allocation records its rebuild from these arrays.
+            volume._track_capture_arrays(tile_points, point_mask, status)
 
         if bg_value is None:
             if volume.device.is_cuda:
@@ -7757,7 +8777,7 @@ class Volume:
                 )
 
         if volume.id == 0:
-            raise RuntimeError("Failed to create volume")
+            raise RuntimeError(f"Failed to create volume: {volume.runtime.get_error_string()}")
 
         if rebuildable:
             volume._rebuild_info = Volume.RebuildInfo(
@@ -7801,14 +8821,18 @@ class Volume:
         reserved capacities and :meth:`get_active_stats` to inspect the current active topology.
 
         Rebuildable CUDA volumes can be allocated during CUDA graph capture when CUDA memory-pool allocation is
-        supported and enabled. Exact, non-rebuildable volume allocation is not graph-capture safe because determining
-        the exact topology size requires device synchronization. Active-topology queries such as
-        :meth:`get_active_stats` must also be performed outside graph capture.
+        supported and enabled. Rebuildable CPU volumes can be allocated during CPU graph capture: the storage is
+        reserved at capture time, and the topology is built from the points on every replay. Exact, non-rebuildable
+        volume allocation is not graph-capture safe because determining the exact topology size requires device
+        synchronization. Active-topology queries such as :meth:`get_active_stats` must also be performed outside
+        graph capture.
 
-        Unspecified node capacities use conservative sparse-grid defaults. In particular, ``max_leaf_nodes`` defaults
-        to ``max_active_voxels`` because arbitrary voxel points can place one active voxel in each leaf node. For dense
-        voxel sets, pass tighter node capacities explicitly to reduce memory use. Non-index volumes are allocated and
-        rebuilt by tiles with :meth:`allocate_by_tiles`, where ``max_tiles`` directly controls leaf capacity.
+        Unspecified capacities use conservative sparse-grid defaults: ``max_active_voxels`` defaults to the number of
+        points, and each node capacity defaults to the capacity of the level below it, because arbitrary voxel points
+        can place each active voxel in its own leaf, lower, and upper node. This reserves about 300 KB per point,
+        mostly for upper nodes, so 100,000 points reserve about 30 GB. Points that are close together need far fewer
+        nodes: pass tighter node capacities explicitly to reduce memory use. Non-index volumes are allocated and rebuilt
+        by tiles with :meth:`allocate_by_tiles`, where ``max_tiles`` directly controls leaf capacity.
 
         Args:
             voxel_points (:class:`warp.array`): Array of positions that define the voxels to be allocated.
@@ -7821,13 +8845,13 @@ class Volume:
               If ``None``, deduced from ``voxel_size``.
             rebuildable: Whether to allocate persistent capacity for rebuilds.
             max_active_voxels: Maximum number of active voxels reserved for rebuilds. Supplying this makes the
-                volume rebuildable.
+                volume rebuildable. Defaults to the number of points, including masked points.
             max_leaf_nodes: Maximum number of NanoVDB leaf nodes reserved for rebuilds. Supplying this makes the
-                volume rebuildable.
+                volume rebuildable. Defaults to ``max_active_voxels``.
             max_lower_nodes: Maximum number of lower internal nodes reserved for rebuilds. Supplying this makes
-                the volume rebuildable.
+                the volume rebuildable. Defaults to ``max_leaf_nodes``.
             max_upper_nodes: Maximum number of upper internal nodes reserved for rebuilds. Supplying this makes
-                the volume rebuildable.
+                the volume rebuildable. Defaults to ``max_lower_nodes``.
             status: Optional one-element ``uint32`` array receiving ``Volume.REBUILD_*`` status flags from the
                 initial build. ``Volume.REBUILD_SUCCESS`` means the requested topology fit in the reserved capacity.
             point_mask: Optional ``int32`` array with one entry per point. Points with a zero mask value are ignored.
@@ -7836,10 +8860,12 @@ class Volume:
         Raises:
             RuntimeError: If ``voxel_points``, ``point_mask``, or ``status`` is not a contiguous array of the
                 required type and shape.
-            RuntimeError: If :class:`Volume` creation fails.
+            RuntimeError: If :class:`Volume` creation fails, for example because the reserved storage can't be
+                allocated.
             ValueError: If neither ``voxel_size`` nor ``transform`` is provided.
             ValueError: If both ``voxel_size`` and ``transform`` are provided.
             ValueError: If a rebuild capacity is not positive or does not fit in ``uint32``.
+            NotImplementedError: If a non-rebuildable volume is allocated during CPU graph capture.
         """
         device = warp.get_device(device)
 
@@ -7863,6 +8889,8 @@ class Volume:
             or max_upper_nodes is not None
         )
 
+        if not rebuildable:
+            warp._src.context._raise_if_cpu_capturing(device, "wp.Volume.allocate_by_voxels() without rebuild capacity")
         status = _volume_rebuild_status_array(status, device) if rebuildable and status is not None else None
         max_active_voxels_c = (
             _volume_rebuild_capacity(max_active_voxels, voxel_points.shape[0], "max_active_voxels")
@@ -7881,6 +8909,10 @@ class Volume:
         status_ptr = ctypes.c_void_p(status.ptr) if status is not None else ctypes.c_void_p(0)
         point_mask = _volume_point_mask_array(point_mask, voxel_points.shape[0], device)
         point_mask_ptr = ctypes.c_void_p(0 if point_mask is None else point_mask.ptr)
+
+        if rebuildable and device.is_cpu:
+            # Under CPU graph capture, the native allocation records its rebuild from these arrays.
+            volume._track_capture_arrays(voxel_points, point_mask, status)
 
         if volume.device.is_cuda:
             volume.id = volume.runtime.core.wp_volume_from_active_voxels_device(
@@ -7915,7 +8947,7 @@ class Volume:
             )
 
         if volume.id == 0:
-            raise RuntimeError("Failed to create volume")
+            raise RuntimeError(f"Failed to create volume: {volume.runtime.get_error_string()}")
 
         if rebuildable:
             volume._rebuild_info = Volume.RebuildInfo(
@@ -7925,6 +8957,7 @@ class Volume:
                 max_lower_nodes_c,
                 max_upper_nodes_c,
             )
+
         return volume
 
     def rebuild(self, points: array, status: array | None = None, point_mask: array | None = None) -> array | None:
@@ -7947,6 +8980,11 @@ class Volume:
 
         Returns:
             The ``status`` array if one was provided, otherwise ``None``.
+
+        Note:
+            Under a CPU graph capture the rebuild is recorded and re-run on replay against the current ``points``,
+            ``point_mask``, and ``status``. Such a graph is replay-only and cannot be serialized with
+            :func:`warp.capture_save`.
 
         Raises:
             RuntimeError: If the volume is not rebuildable.
@@ -7981,10 +9019,12 @@ class Volume:
         point_mask_ptr = ctypes.c_void_p(0 if point_mask is None else point_mask.ptr)
         in_world_space = type_scalar_type(tile_points.dtype) is float32
         transform_buf, translation_buf = self._grid_transform_buffers()
+        if self.device.is_cpu:
+            self._track_capture_arrays(tile_points, point_mask, status)
 
         if self.is_index:
             if self.device.is_cuda:
-                self.runtime.core.wp_volume_index_rebuild_from_tiles_device(
+                if not self.runtime.core.wp_volume_index_rebuild_from_tiles_device(
                     self.id,
                     ctypes.c_void_p(tile_points.ptr),
                     tile_points.shape[0],
@@ -7993,7 +9033,8 @@ class Volume:
                     translation_buf,
                     in_world_space,
                     status_ptr,
-                )
+                ):
+                    raise RuntimeError(f"Failed to rebuild volume: {self.runtime.get_error_string()}")
             else:
                 self.runtime.core.wp_volume_index_rebuild_from_tiles_host(
                     self.id,
@@ -8009,7 +9050,7 @@ class Volume:
             cvalue = self._rebuild_bg_value
             cvalue_ptr = ctypes.pointer(cvalue)
             if self.device.is_cuda:
-                self.runtime.core.wp_volume_rebuild_from_tiles_device(
+                if not self.runtime.core.wp_volume_rebuild_from_tiles_device(
                     self.id,
                     ctypes.c_void_p(tile_points.ptr),
                     tile_points.shape[0],
@@ -8021,7 +9062,8 @@ class Volume:
                     ctypes.sizeof(cvalue),
                     self._rebuild_bg_type,
                     status_ptr,
-                )
+                ):
+                    raise RuntimeError(f"Failed to rebuild volume: {self.runtime.get_error_string()}")
             else:
                 self.runtime.core.wp_volume_rebuild_from_tiles_host(
                     self.id,
@@ -8059,9 +9101,11 @@ class Volume:
         point_mask_ptr = ctypes.c_void_p(0 if point_mask is None else point_mask.ptr)
         in_world_space = type_scalar_type(voxel_points.dtype) is float32
         transform_buf, translation_buf = self._grid_transform_buffers()
+        if self.device.is_cpu:
+            self._track_capture_arrays(voxel_points, point_mask, status)
 
         if self.device.is_cuda:
-            self.runtime.core.wp_volume_rebuild_from_active_voxels_device(
+            if not self.runtime.core.wp_volume_rebuild_from_active_voxels_device(
                 self.id,
                 ctypes.c_void_p(voxel_points.ptr),
                 voxel_points.shape[0],
@@ -8070,7 +9114,8 @@ class Volume:
                 translation_buf,
                 in_world_space,
                 status_ptr,
-            )
+            ):
+                raise RuntimeError(f"Failed to rebuild volume: {self.runtime.get_error_string()}")
         else:
             self.runtime.core.wp_volume_rebuild_from_active_voxels_host(
                 self.id,
@@ -8261,7 +9306,8 @@ class HashGrid:
         """Class representing a hash grid object for accelerated point queries.
 
         Attributes:
-            id: Unique identifier for this hash grid object, can be passed to kernels.
+            id: Object ID to pass to kernel parameters and struct fields of type :class:`warp.handle`.
+              Keep this hash grid alive while its ID is in use.
             device: Device this object lives on, all buffers must live on the same device.
             dtype: Scalar data type (float16, float32, or float64).
 

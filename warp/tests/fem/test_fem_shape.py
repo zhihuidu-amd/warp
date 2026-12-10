@@ -33,6 +33,9 @@ from warp.fem.space.shape import (
 )
 from warp.tests.unittest_utils import *
 
+# These tests run without a device, so initialize Warp here rather than inside the first test, whose output is checked
+wp.init()
+
 
 @wp.func
 def _expect_near(a: Any, b: Any, tol: float):
@@ -271,8 +274,6 @@ def test_square_shape_functions(test, device):
     test_shape_function_gradient(test, B_2, square_coord_sampler, square_coord_delta_sampler)
     test_shape_function_gradient(test, B_3, square_coord_sampler, square_coord_delta_sampler)
 
-    wp.synchronize()
-
 
 def test_cube_shape_functions(test, device):
     CUBE_CENTER_COORDS = wp.constant(Coords(0.5, 0.5, 0.5))
@@ -349,8 +350,6 @@ def test_cube_shape_functions(test, device):
     test_shape_function_gradient(test, B_2, cube_coord_sampler, cube_coord_delta_sampler)
     test_shape_function_gradient(test, B_3, cube_coord_sampler, cube_coord_delta_sampler)
 
-    wp.synchronize()
-
 
 def test_tri_shape_functions(test, device):
     TRI_CENTER_COORDS = wp.constant(Coords(1 / 3.0, 1 / 3.0, 1 / 3.0))
@@ -400,8 +399,6 @@ def test_tri_shape_functions(test, device):
     RT_1 = TriangleRaviartThomasShapeFunctions(degree=1)
     test_shape_function_gradient(test, RT_1, tri_coord_sampler, tri_coord_delta_sampler, pure_spherical=True)
 
-    wp.synchronize()
-
 
 def test_tet_shape_functions(test, device):
     TET_CENTER_COORDS = wp.constant(Coords(1 / 4.0, 1 / 4.0, 1 / 4.0))
@@ -446,8 +443,6 @@ def test_tet_shape_functions(test, device):
 
     RT_1 = TetrahedronRaviartThomasShapeFunctions(degree=1)
     test_shape_function_gradient(test, RT_1, tet_coord_sampler, tet_coord_delta_sampler, pure_spherical=True)
-
-    wp.synchronize()
 
 
 class TestFemShape(unittest.TestCase):

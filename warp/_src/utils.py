@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import cProfile
-import gc
+import ctypes
 import hashlib
 import operator
 import os
@@ -22,11 +23,22 @@ import warp._src.context as context
 import warp._src.types
 from warp._src import logger as _logger_module
 from warp._src.context import Allocator, CaptureMode, DeviceLike, _validate_allocator, timing_result_t
+from warp._src.function_dispatch import warp_function
 from warp._src.logger import Logger, LoggerBasic, _validate_logger, get_logger, log_debug, set_logger
 from warp._src.types import Array, DType, type_repr, types_equal
 
 # Cache for wp.map(): (func_name, input_descriptors, output_type_descriptor) -> (out_dtypes, kernel)
 map_cache: dict[tuple, tuple] = {}
+
+
+class _DeprecatedArgumentDefault:
+    """Represent an old public default while detecting whether it was supplied."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __repr__(self):
+        return repr(self.value)
 
 
 # expand a 7-vec to a tuple of arrays
@@ -63,7 +75,109 @@ def quat_between_vectors(a: wp.vec3, b: wp.vec3) -> wp.quat:
     return wp.normalize(q)
 
 
-def array_scan(in_array: wp.array, out_array: wp.array, inclusive: bool = True) -> None:
+_NO_SCOPE = contextlib.nullcontext()
+
+
+def _cuda_device_scope(device) -> contextlib.AbstractContextManager:
+    """Make a CUDA ``device``'s context current for a native call; do nothing for the CPU.
+
+    The native CUDA helpers run on the current context's stream and allocate there,
+    so a call on another device's arrays must make that device's context current first.
+    """
+    return device.context_guard if device.is_cuda else _NO_SCOPE
+
+
+def _check_native_strides(operation, *strides):
+    """Reject byte strides that ctypes would silently wrap when passed as native ``int`` arguments."""
+    for stride in strides:
+        if not -(1 << 31) <= stride <= (1 << 31) - 1:
+            raise ValueError(
+                f"{operation}() requires byte strides that fit in a signed 32-bit integer, got {stride} bytes."
+            )
+
+
+def _array_scan_scalar_type(dtype: type) -> type:
+    """Return the scalar type that :func:`array_scan` scans for ``dtype``, or raise if unsupported."""
+    if wp._src.types.type_is_scalar(dtype) or wp._src.types.type_is_vector(dtype):
+        scalar_type = wp._src.types.type_to_warp(wp._src.types.type_scalar_type(dtype))
+        if scalar_type in (wp.int32, wp.int64, wp.float32, wp.float64):
+            return scalar_type
+    raise RuntimeError(f"Unsupported data type: {type_repr(dtype)}")
+
+
+def array_scan_temp_storage_size(count: int, dtype: type, device: DeviceLike = None) -> int:
+    """Return the temporary storage size in bytes that :func:`array_scan` needs.
+
+    Use this to allocate a buffer for the ``temp_storage`` argument of
+    :func:`array_scan` ahead of time, for example before a graph capture.
+
+    The size depends on ``count``, the scalar type of ``dtype``, and the
+    device. It does not depend on the vector length of ``dtype``, on whether
+    the scan is inclusive or exclusive, or on the array strides, so one buffer
+    can serve all of these. A buffer sized for ``count`` elements is also large
+    enough for any scan of at most ``count`` elements with the same scalar type
+    on the same device. CPU scans need no temporary storage, so the size is
+    ``0`` on CPU devices.
+
+    Args:
+        count: Number of array elements to scan.
+        dtype: Data type of the arrays to scan. Must be a scalar or vector type
+          with scalar type ``int32``, ``int64``, ``float32``, or ``float64``.
+        device: The device the scan runs on. If ``None``, the default device is used.
+
+    Returns:
+        The number of bytes of temporary storage required.
+
+    Raises:
+        RuntimeError: If ``dtype`` is unsupported or if the size query fails.
+        ValueError: If ``count`` is negative or exceeds the 32-bit element limit.
+
+    Example:
+        .. code-block:: python
+
+            n = 4096
+            temp = wp.empty(
+                wp.utils.array_scan_temp_storage_size(n, wp.int32, device="cuda:0"),
+                dtype=wp.uint8,
+                device="cuda:0",
+            )
+            src = wp.ones(n, dtype=wp.int32, device="cuda:0")
+            dst = wp.empty_like(src)
+
+            with wp.ScopedCapture(device="cuda:0") as capture:
+                wp.utils.array_scan(src, dst, inclusive=False, temp_storage=temp)
+    """
+    count = operator.index(count)
+    if count < 0 or count > 2**31 - 1:
+        raise ValueError(f"count must be in the range [0, 2**31 - 1], got {count}")
+
+    scalar_type = _array_scan_scalar_type(dtype)
+
+    device = wp.get_device(device)
+    if not device.is_cuda or count == 0:
+        return 0
+
+    from warp._src.context import runtime  # noqa: PLC0415
+
+    if scalar_type == wp.int32:
+        native_func = runtime.core.wp_array_scan_int_device_temp_storage_size
+    elif scalar_type == wp.int64:
+        native_func = runtime.core.wp_array_scan_int64_device_temp_storage_size
+    elif scalar_type == wp.float32:
+        native_func = runtime.core.wp_array_scan_float_device_temp_storage_size
+    else:
+        native_func = runtime.core.wp_array_scan_double_device_temp_storage_size
+
+    size = ctypes.c_size_t(0)
+    if not native_func(device.context, count, ctypes.byref(size)):
+        raise RuntimeError(runtime.get_error_string())
+    return size.value
+
+
+@warp_function
+def array_scan(
+    in_array: wp.array, out_array: wp.array, inclusive: bool = True, temp_storage: wp.array | None = None
+) -> None:
     """Perform a scan (prefix sum) operation on an array.
 
     This function computes the inclusive or exclusive scan of the input array and stores the result in the output array.
@@ -76,15 +190,39 @@ def array_scan(in_array: wp.array, out_array: wp.array, inclusive: bool = True) 
     negatively-strided arrays raise :exc:`NotImplementedError`; run those scans
     outside the captured region.
 
+    On CUDA devices, the scan allocates temporary storage and frees it before
+    returning unless ``temp_storage`` is given. A caller-provided buffer is
+    only accessed by work enqueued on the current stream of
+    ``in_array.device``, in stream order. Scans that run one after another on
+    the same stream may share one buffer, but scans that can run concurrently,
+    such as scans on different streams, need separate buffers. A CUDA graph
+    that captures the scan refers to the buffer's address, so keep the buffer
+    alive and do not reallocate it for as long as the graph may be launched.
+    A graph saved with :func:`wp.capture_save() <warp.capture_save>` does not
+    store the buffer; :func:`wp.capture_load() <warp.capture_load>` gives the
+    loaded graph its own scan storage, including for scans in conditional
+    bodies.
+
     Args:
         in_array: Input array to scan. Must be a scalar or vector type with scalar type ``int32``, ``int64``,
           ``float32``, or ``float64``.
         out_array: Output array to store scan results. Must match input array type and size.
         inclusive: If ``True``, performs an inclusive scan (includes current element in sum).
           If ``False``, performs an exclusive scan (excludes current element).
+        temp_storage: Optional caller-provided temporary storage for CUDA scans.
+          If ``None``, the scan allocates its temporary storage and frees it
+          before returning. Otherwise, this must be a contiguous array on the
+          same device as ``in_array`` holding at least
+          :func:`array_scan_temp_storage_size` bytes; its data type does not
+          matter and its contents are overwritten. The scan then neither
+          allocates nor frees memory, which makes it usable in
+          :func:`wp.capture_if() <warp.capture_if>` and
+          :func:`wp.capture_while() <warp.capture_while>` bodies and in CUDA
+          graph captures that Warp did not start. CPU scans do not use it.
 
     Raises:
-        RuntimeError: If array storage devices don't match, if storage size is insufficient, or if data types are unsupported.
+        RuntimeError: If array storage devices don't match, if storage size is insufficient, if data types
+          are unsupported, or if ``temp_storage`` is invalid or too small.
         NotImplementedError: If called with a non-empty, negatively-strided
           array during CPU graph capture or CUDA graph capture with
           ``apic=True``.
@@ -101,6 +239,16 @@ def array_scan(in_array: wp.array, out_array: wp.array, inclusive: bool = True) 
             f"In and out array data types do not match ({type_repr(in_array.dtype)} vs {type_repr(out_array.dtype)})"
         )
 
+    if temp_storage is not None:
+        if not isinstance(temp_storage, Array):
+            raise RuntimeError(f"temp_storage must be a Warp array, got {type(temp_storage).__name__}")
+        if temp_storage.device != in_array.device:
+            raise RuntimeError(
+                f"temp_storage device does not match the array device ({temp_storage.device} vs {in_array.device})"
+            )
+        if not temp_storage.is_contiguous:
+            raise RuntimeError("temp_storage must be contiguous")
+
     if in_array.size == 0:
         return
 
@@ -110,14 +258,18 @@ def array_scan(in_array: wp.array, out_array: wp.array, inclusive: bool = True) 
     if not out_array.is_contiguous and out_array.ndim != 1:
         raise RuntimeError("Output array must be contiguous or one-dimensional")
 
-    if not (wp._src.types.type_is_scalar(in_array.dtype) or wp._src.types.type_is_vector(in_array.dtype)):
-        raise RuntimeError(f"Unsupported data type: {type_repr(in_array.dtype)}")
-
-    scalar_type = wp._src.types.type_scalar_type(in_array.dtype)
+    scalar_type = _array_scan_scalar_type(in_array.dtype)
     type_length = wp._src.types.type_size(in_array.dtype)
     dtype_size = wp._src.types.type_size_in_bytes(in_array.dtype)
     in_stride = in_array.strides[0] if in_array.ndim == 1 and not in_array.is_contiguous else dtype_size
     out_stride = out_array.strides[0] if out_array.ndim == 1 and not out_array.is_contiguous else dtype_size
+
+    if in_array.size == 1:
+        # a single element only reads index 0, so its stride doesn't matter
+        in_stride = out_stride = dtype_size
+
+    # check before tracking, so a rejected stride leaves an APIC capture untouched
+    _check_native_strides("array_scan", in_stride, out_stride)
 
     from warp._src.context import (  # noqa: PLC0415
         _get_apic_capture_for_device,
@@ -161,13 +313,41 @@ def array_scan(in_array: wp.array, out_array: wp.array, inclusive: bool = True) 
         else:
             raise RuntimeError(f"Unsupported data type: {type_repr(in_array.dtype)}")
 
-    status = native_func(in_array.ptr, out_array.ptr, in_array.size, in_stride, out_stride, type_length, inclusive)
+    if in_array.device.is_cpu:
+        native_func(in_array.ptr, out_array.ptr, in_array.size, in_stride, out_stride, type_length, inclusive)
+        return
+
+    temp_ptr = 0
+    temp_bytes = 0
+    if temp_storage is not None:
+        temp_bytes = temp_storage.size * wp._src.types.type_size_in_bytes(temp_storage.dtype)
+        if temp_bytes == 0:
+            # A null pointer would make the native scan allocate instead.
+            required = array_scan_temp_storage_size(in_array.size, in_array.dtype, in_array.device)
+            raise RuntimeError(
+                f"Warp error: array_scan() temporary storage is too small: {required} bytes required, 0 bytes provided"
+            )
+        temp_ptr = temp_storage.ptr
+
+    with _cuda_device_scope(in_array.device):
+        status = native_func(
+            in_array.ptr,
+            out_array.ptr,
+            in_array.size,
+            in_stride,
+            out_stride,
+            type_length,
+            inclusive,
+            temp_ptr,
+            temp_bytes,
+        )
 
     # Only the CUDA implementations return a status.
     if in_array.device.is_cuda and not status:
         raise RuntimeError(runtime.get_error_string())
 
 
+@warp_function
 def radix_sort_pairs(
     keys: wp.array, values: wp.array, count: int, begin_bit: int = 0, end_bit: int | None = None
 ) -> None:
@@ -269,23 +449,27 @@ def radix_sort_pairs(
     elif keys.device.is_cuda:
         _warn_unpredicated_library_dispatch("wp.utils.radix_sort_pairs")
         if keys.dtype == wp.int32:
-            runtime.core.wp_radix_sort_pairs_int_device(keys.ptr, values.ptr, count, begin_bit, end_bit, value_size)
+            native_func = runtime.core.wp_radix_sort_pairs_int_device
         elif keys.dtype == wp.uint32:
-            runtime.core.wp_radix_sort_pairs_uint_device(keys.ptr, values.ptr, count, begin_bit, end_bit, value_size)
+            native_func = runtime.core.wp_radix_sort_pairs_uint_device
         elif keys.dtype == wp.float32:
-            runtime.core.wp_radix_sort_pairs_float_device(keys.ptr, values.ptr, count, begin_bit, end_bit, value_size)
+            native_func = runtime.core.wp_radix_sort_pairs_float_device
         elif keys.dtype == wp.float64:
-            runtime.core.wp_radix_sort_pairs_double_device(keys.ptr, values.ptr, count, begin_bit, end_bit, value_size)
+            native_func = runtime.core.wp_radix_sort_pairs_double_device
         elif keys.dtype == wp.int64:
-            runtime.core.wp_radix_sort_pairs_int64_device(keys.ptr, values.ptr, count, begin_bit, end_bit, value_size)
+            native_func = runtime.core.wp_radix_sort_pairs_int64_device
         elif keys.dtype == wp.uint64:
-            runtime.core.wp_radix_sort_pairs_uint64_device(keys.ptr, values.ptr, count, begin_bit, end_bit, value_size)
+            native_func = runtime.core.wp_radix_sort_pairs_uint64_device
         else:
             raise RuntimeError(
                 f"Unsupported keys and values data types: {type_repr(keys.dtype)}, {type_repr(values.dtype)}"
             )
+        with keys.device.context_guard:
+            if not native_func(keys.ptr, values.ptr, count, begin_bit, end_bit, value_size):
+                raise RuntimeError(runtime.get_error_string())
 
 
+@warp_function
 def segmented_sort_pairs(
     keys: wp.array[wp.int32] | wp.array[wp.float32],
     values: wp.array[wp.int32],
@@ -468,27 +652,24 @@ def segmented_sort_pairs(
     elif keys.device.is_cuda:
         _warn_unpredicated_library_dispatch("wp.utils.segmented_sort_pairs")
         if keys.dtype == wp.int32 and values.dtype == wp.int32:
-            runtime.core.wp_segmented_sort_pairs_int_device(
-                keys.ptr,
-                values.ptr,
-                count,
-                segment_start_indices_ptr,
-                segment_end_indices_ptr,
-                num_segments,
-            )
+            native_func = runtime.core.wp_segmented_sort_pairs_int_device
         elif keys.dtype == wp.float32 and values.dtype == wp.int32:
-            runtime.core.wp_segmented_sort_pairs_float_device(
-                keys.ptr,
-                values.ptr,
-                count,
-                segment_start_indices_ptr,
-                segment_end_indices_ptr,
-                num_segments,
-            )
+            native_func = runtime.core.wp_segmented_sort_pairs_float_device
         else:
             raise RuntimeError(f"Unsupported data type: {type_repr(keys.dtype)}")
+        with keys.device.context_guard:
+            if not native_func(
+                keys.ptr,
+                values.ptr,
+                count,
+                segment_start_indices_ptr,
+                segment_end_indices_ptr,
+                num_segments,
+            ):
+                raise RuntimeError(runtime.get_error_string())
 
 
+@warp_function
 def runlength_encode(
     values: wp.array,
     run_values: wp.array,
@@ -592,9 +773,11 @@ def runlength_encode(
     elif values.device.is_cuda:
         _warn_unpredicated_library_dispatch("wp.utils.runlength_encode")
         if values.dtype == wp.int32:
-            runtime.core.wp_runlength_encode_int_device(
-                values.ptr, run_values.ptr, run_lengths.ptr, run_count.ptr, value_count
-            )
+            with values.device.context_guard:
+                if not runtime.core.wp_runlength_encode_int_device(
+                    values.ptr, run_values.ptr, run_lengths.ptr, run_count.ptr, value_count
+                ):
+                    raise RuntimeError(runtime.get_error_string())
         else:
             raise RuntimeError(f"Unsupported data type: {type_repr(values.dtype)}")
 
@@ -663,6 +846,7 @@ def _array_is_compact(values):
     return True
 
 
+@warp_function
 def array_sum(
     values: wp.array, out: wp.array | None = None, value_count: int | None = None, axis: int | None = None
 ) -> wp.array | float:
@@ -768,6 +952,10 @@ def array_sum(
         if has_reduction_work:
             scalar_size = wp._src.types.type_size_in_bytes(scalar_type)
             _validate_apic_array_reduction_layout("array_sum", (values,), out, axis, output_shape, scalar_size)
+        elif value_count == 0 and not out.is_contiguous:
+            # out.zero_() needs this descriptor: build it before tracking, so a rejected stride
+            # leaves the capture untouched
+            out.__ctype__()
         apic_capture.track_array(values)
         apic_capture.track_array(out)
 
@@ -797,28 +985,39 @@ def array_sum(
         if requires_copy:
             values = values.contiguous()
         stride = wp._src.types.type_size_in_bytes(values.dtype)
-        native_func(values.ptr, out.ptr, value_count, stride, type_size)
+        with _cuda_device_scope(values.device):
+            status = native_func(values.ptr, out.ptr, value_count, stride, type_size)
+            if values.device.is_cuda and not status:
+                raise RuntimeError(context.runtime.get_error_string())
 
         if host_return:
             return out.numpy()[0]
         return out
 
-    stride = values.strides[axis]
-    for idx in np.ndindex(output_shape):
-        out_offset = sum(i * s for i, s in zip(idx, out.strides, strict=True))
-        val_offset = sum(i * s for i, s in zip(idx, values.strides, strict=True))
+    # a single value per reduction only reads index 0, so its stride doesn't matter
+    stride = values.strides[axis] if value_count > 1 else 0
+    # an empty output never calls into native code, so its stride doesn't matter either
+    if out.size > 0:
+        _check_native_strides("array_sum", stride)
+    with _cuda_device_scope(values.device):
+        for idx in np.ndindex(output_shape):
+            out_offset = sum(i * s for i, s in zip(idx, out.strides, strict=True))
+            val_offset = sum(i * s for i, s in zip(idx, values.strides, strict=True))
 
-        native_func(
-            values.ptr + val_offset,
-            out.ptr + out_offset,
-            value_count,
-            stride,
-            type_size,
-        )
+            status = native_func(
+                values.ptr + val_offset,
+                out.ptr + out_offset,
+                value_count,
+                stride,
+                type_size,
+            )
+            if values.device.is_cuda and not status:
+                raise RuntimeError(context.runtime.get_error_string())
 
     return out
 
 
+@warp_function
 def array_inner(
     a: wp.array, b: wp.array, out: wp.array | None = None, count: int | None = None, axis: int | None = None
 ) -> wp.array | float:
@@ -940,6 +1139,10 @@ def array_inner(
         if has_reduction_work:
             scalar_size = wp._src.types.type_size_in_bytes(scalar_type)
             _validate_apic_array_reduction_layout("array_inner", (a, b), out, axis, output_shape, scalar_size)
+        elif count == 0 and not out.is_contiguous:
+            # out.zero_() needs this descriptor: build it before tracking, so a rejected stride
+            # leaves the capture untouched
+            out.__ctype__()
         apic_capture.track_array(a)
         apic_capture.track_array(b)
         apic_capture.track_array(out)
@@ -972,29 +1175,39 @@ def array_inner(
             b = b.contiguous()
         stride_a = wp._src.types.type_size_in_bytes(a.dtype)
         stride_b = wp._src.types.type_size_in_bytes(b.dtype)
-        native_func(a.ptr, b.ptr, out.ptr, count, stride_a, stride_b, type_size)
+        with _cuda_device_scope(a.device):
+            status = native_func(a.ptr, b.ptr, out.ptr, count, stride_a, stride_b, type_size)
+            if a.device.is_cuda and not status:
+                raise RuntimeError(context.runtime.get_error_string())
 
         if host_return:
             return out.numpy()[0]
         return out
 
-    stride_a = a.strides[axis]
-    stride_b = b.strides[axis]
+    # a single value per reduction only reads index 0, so its strides don't matter
+    stride_a = a.strides[axis] if count > 1 else 0
+    stride_b = b.strides[axis] if count > 1 else 0
+    # an empty output never calls into native code, so its strides don't matter either
+    if out.size > 0:
+        _check_native_strides("array_inner", stride_a, stride_b)
 
-    for idx in np.ndindex(output_shape):
-        out_offset = sum(i * s for i, s in zip(idx, out.strides, strict=True))
-        a_offset = sum(i * s for i, s in zip(idx, a.strides, strict=True))
-        b_offset = sum(i * s for i, s in zip(idx, b.strides, strict=True))
+    with _cuda_device_scope(a.device):
+        for idx in np.ndindex(output_shape):
+            out_offset = sum(i * s for i, s in zip(idx, out.strides, strict=True))
+            a_offset = sum(i * s for i, s in zip(idx, a.strides, strict=True))
+            b_offset = sum(i * s for i, s in zip(idx, b.strides, strict=True))
 
-        native_func(
-            a.ptr + a_offset,
-            b.ptr + b_offset,
-            out.ptr + out_offset,
-            count,
-            stride_a,
-            stride_b,
-            type_size,
-        )
+            status = native_func(
+                a.ptr + a_offset,
+                b.ptr + b_offset,
+                out.ptr + out_offset,
+                count,
+                stride_a,
+                stride_b,
+                type_size,
+            )
+            if a.device.is_cuda and not status:
+                raise RuntimeError(context.runtime.get_error_string())
 
     return out
 
@@ -1298,7 +1511,8 @@ def map(
         *inputs: The input arrays or values to pass to the function.
         out: Optional output array(s) to store the result(s). If None, the output array(s) will be created automatically.
         return_kernel: If True, only return the generated kernel without performing the mapping operation.
-        block_dim: The requested number of threads per block. Defaults to 1 on CPU and 256 on CUDA.
+        block_dim: The requested number of threads per block. Defaults to 256 on CUDA. On CPU, defaults to
+            256 when :attr:`warp.config.enable_cpu_blocks` is ``True`` and to 1 otherwise.
         device: The device on which to run the kernel.
 
     Returns:
@@ -1641,49 +1855,6 @@ class MeshAdjacency:
             edge = MeshEdge(i0, i1, o, -1, f, -1)
 
         self.edges[key] = edge
-
-
-def mem_report():  # pragma: no cover
-    def _mem_report(tensors, mem_type):
-        """Print the selected tensors of type
-        There are two major storage types in our major concern:
-            - GPU: tensors transferred to CUDA devices
-            - CPU: tensors remaining on the system memory (usually unimportant)
-        Args:
-            - tensors: the tensors of specified type
-            - mem_type: 'CPU' or 'GPU' in current implementation"""
-        total_numel = 0
-        total_mem = 0
-        visited_data = []
-        for tensor in tensors:
-            if tensor.is_sparse:
-                continue
-            # a data_ptr indicates a memory block allocated
-            data_ptr = tensor.storage().data_ptr()
-            if data_ptr in visited_data:
-                continue
-            visited_data.append(data_ptr)
-
-            numel = tensor.storage().size()
-            total_numel += numel
-            element_size = tensor.storage().element_size()
-            mem = numel * element_size / 1024 / 1024  # 32bit=4Byte, MByte
-            total_mem += mem
-        print(f"Type: {mem_type:<4} | Total Tensors: {total_numel:>8} | Used Memory: {total_mem:>8.2f} MB")
-
-    import torch  # noqa: PLC0415
-
-    gc.collect()
-
-    LEN = 65
-    objects = gc.get_objects()
-    # print('%s\t%s\t\t\t%s' %('Element type', 'Size', 'Used MEM(MBytes)') )
-    tensors = [obj for obj in objects if torch.is_tensor(obj)]
-    cuda_tensors = [t for t in tensors if t.is_cuda]
-    host_tensors = [t for t in tensors if not t.is_cuda]
-    _mem_report(cuda_tensors, "GPU")
-    _mem_report(host_tensors, "CPU")
-    print("=" * LEN)
 
 
 class ScopedDevice:
