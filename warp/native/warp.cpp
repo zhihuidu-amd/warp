@@ -1137,6 +1137,7 @@ WP_API void* wp_cuda_device_get_primary_context(int ordinal) { return NULL; }
 WP_API const char* wp_cuda_device_get_name(int ordinal) { return NULL; }
 WP_API int wp_cuda_device_get_arch(int ordinal) { return 0; }
 WP_API int wp_cuda_device_get_sm_count(int ordinal) { return 0; }
+WP_API const char* wp_cuda_device_get_arch_name(int ordinal) { return ""; }
 WP_API int wp_cuda_device_get_max_shared_memory(int ordinal) { return 0; }
 WP_API void wp_cuda_device_get_uuid(int ordinal, char uuid[16]) { }
 WP_API int wp_cuda_device_get_pci_domain_id(int ordinal) { return -1; }
@@ -1149,6 +1150,7 @@ WP_API int wp_cuda_device_get_host_native_atomic_supported(int ordinal) { return
 WP_API int wp_cuda_device_get_managed_memory_supported(int ordinal) { return 0; }
 WP_API int wp_cuda_device_get_concurrent_managed_access_supported(int ordinal) { return 0; }
 WP_API int wp_cuda_pointer_get_memory_kind(void* context, void* ptr) { return WP_MEMORY_KIND_UNKNOWN; }
+WP_API int wp_cuda_device_is_texture_hardware_supported(int ordinal, int ndim) { return 0; }
 WP_API int wp_cuda_device_is_mempool_supported(int ordinal) { return 0; }
 WP_API int wp_cuda_device_is_ipc_supported(int ordinal) { return 0; }
 WP_API int wp_cuda_device_set_mempool_release_threshold(int ordinal, uint64_t threshold) { return 0; }

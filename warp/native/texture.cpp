@@ -104,6 +104,9 @@ void wp_texture_destroy_host(uint64_t tex_handle)
 // ============================================================================
 
 #include "cuda_util.h"
+#if WP_ENABLE_HIP
+#include "texture_software.h"
+#endif
 
 // Helper function to get CUDA array format from dtype
 static CUarray_format get_cuda_format(int dtype)
@@ -177,33 +180,10 @@ uint64_t wp_texture_create_device(
         return 0;
     }
 
-#if defined(WP_ENABLE_HIP) && WP_ENABLE_HIP
-    // ROCm 7.2 does not implement CUDA array allocation, which every texture
-    // needs before a texture object exists. Measured on gfx942, not inferred --
-    // a probe called array creation in four configurations and all four
-    // returned 801 (hipErrorNotSupported):
-    //
-    //     3D Depth=0 (CUDA 2D convention)  -> 801
-    //     3D Depth=1                       -> 801
-    //     hipArrayCreate 2D                -> 801
-    //     3D Depth=1 NumChannels=1         -> 801
-    //
-    // So it is not the depth convention, the 3D entry point, or the channel
-    // count: array allocation itself is absent. The entry points ARE bound in
-    // hip_util.h, which is why this surfaced as an opaque runtime error rather
-    // than a missing symbol.
-    //
-    // Fail here, with a reason. Otherwise the call proceeds and dies inside
-    // allocation, which produced 74 instances of "Failed to create CUDA
-    // texture: Warp CUDA error 801" in Warp's own test suite -- an error that
-    // reads like a bug in the caller. The device-side sampler is already
-    // handled by WP_TEXTURE_USE_HW_SAMPLER in texture.h; this is the host half.
-    wp::set_error_string(
-        "Warp error: Textures are not supported on HIP/ROCm devices: CUDA array "
-        "allocation returns hipErrorNotSupported (801) on this platform"
-    );
-    return 0;
-#else
+#if WP_ENABLE_HIP
+    if (wp_texture_software_enabled(context, ndim))
+        return wp_texture_software_create(context, ndim, shape, num_channels, dtype, num_mip_levels);
+#endif
 
     ContextGuard guard(context);
 
@@ -223,6 +203,25 @@ uint64_t wp_texture_create_device(
 
     if (num_mip_levels > 1) {
         CUmipmappedArray mipmap_array = NULL;
+#if WP_ENABLE_HIP
+        // gfx90a has no image sample instruction with an explicit level of detail (HIP's tex1DLod/tex2DLod compile to
+        // nothing for it), so its mipmapped textures are sampled in software like its 3D textures
+        // (WP_TEXTURE_SOFTWARE_FALLBACK in texture.h)
+        if (strncmp(wp_cuda_device_get_arch_name(wp_cuda_context_get_device_ordinal(context)), "gfx90a", 6) == 0)
+            return wp_texture_software_create(context, ndim, shape, num_channels, dtype, num_mip_levels);
+#endif
+#if WP_ENABLE_HIP && defined(_WIN32)
+        // HIP documents its mipmapped arrays as still under development on Windows: where they cannot be created,
+        // keep the texture in device memory and sample it in software (WP_TEXTURE_SOFTWARE_FALLBACK in texture.h)
+        CUarray level_array = NULL;
+        if (cuMipmappedArrayCreate_f(&mipmap_array, &arr_desc, (unsigned int)num_mip_levels) != CUDA_SUCCESS
+            || cuMipmappedArrayGetLevel_f(&level_array, mipmap_array, 0) != CUDA_SUCCESS) {
+            if (mipmap_array)
+                (void)cuMipmappedArrayDestroy_f(mipmap_array);
+            return wp_texture_software_create(context, ndim, shape, num_channels, dtype, num_mip_levels);
+        }
+        return reinterpret_cast<uint64_t>(mipmap_array);
+#endif
         if (!check_cu(cuMipmappedArrayCreate_f(&mipmap_array, &arr_desc, (unsigned int)num_mip_levels))) {
             return 0;
         }
@@ -234,11 +233,14 @@ uint64_t wp_texture_create_device(
         return 0;
     }
     return reinterpret_cast<uint64_t>(cuda_array);
-#endif  // WP_ENABLE_HIP
 }
 
 void wp_texture_destroy_device(void* context, uint64_t array_handle, bool is_mipmapped)
 {
+#if WP_ENABLE_HIP
+    if (wp_texture_software_owns(array_handle))
+        return wp_texture_software_destroy(context, array_handle);
+#endif
     release_or_defer(is_mipmapped ? ReleaseKind::MipmappedArray : ReleaseKind::Array, context, array_handle);
 }
 
@@ -249,6 +251,11 @@ uint64_t wp_texture_get_mip_level_array_device(void* context, uint64_t mipmap_ar
         return 0;
     }
 
+#if WP_ENABLE_HIP
+    if (wp_texture_software_owns(mipmap_array_handle))
+        return wp_texture_software_get_mip_level(mipmap_array_handle, level);
+#endif
+
     ContextGuard guard(context);
 
     CUarray level_array = NULL;
@@ -258,6 +265,25 @@ uint64_t wp_texture_get_mip_level_array_device(void* context, uint64_t mipmap_ar
         return 0;
     }
     return reinterpret_cast<uint64_t>(level_array);
+}
+
+// MemoryType in texture.py carries the CUDA driver values (host 1, device 2, array 3);
+// HIP numbers its array type differently, so translate rather than cast
+static bool texture_memory_type(int warp_memory_type, CUmemorytype* memory_type)
+{
+    switch (warp_memory_type) {
+    case 1:
+        *memory_type = CU_MEMORYTYPE_HOST;
+        return true;
+    case 2:
+        *memory_type = CU_MEMORYTYPE_DEVICE;
+        return true;
+    case 3:
+        *memory_type = CU_MEMORYTYPE_ARRAY;
+        return true;
+    default:
+        return false;
+    }
 }
 
 bool wp_texture_copy_device(
@@ -276,6 +302,13 @@ bool wp_texture_copy_device(
     void* stream
 )
 {
+#if WP_ENABLE_HIP
+    if (wp_texture_software_owns_copy(dst_memory_type, dst_handle, src_memory_type, src_handle))
+        return wp_texture_software_copy(
+            context, width_bytes, height, depth, dst_memory_type, dst_handle, dst_pitch, dst_height, src_memory_type,
+            src_handle, src_pitch, src_height, stream
+        );
+#endif
     ContextGuard guard(context);
 
     CUstream cuda_stream = static_cast<CUstream>(stream);
@@ -285,30 +318,34 @@ bool wp_texture_copy_device(
     copy_params.Height = height;
     copy_params.Depth = depth;
 
-    copy_params.dstMemoryType = static_cast<CUmemorytype>(dst_memory_type);
-    if (dst_memory_type == CU_MEMORYTYPE_HOST) {
-        copy_params.dstHost = reinterpret_cast<void*>(dst_handle);
-    } else if (dst_memory_type == CU_MEMORYTYPE_DEVICE) {
-        copy_params.dstDevice = static_cast<CUdeviceptr>(dst_handle);
-    } else if (dst_memory_type == CU_MEMORYTYPE_ARRAY) {
-        copy_params.dstArray = reinterpret_cast<CUarray>(dst_handle);
-    } else {
+    CUmemorytype dst_type;
+    if (!texture_memory_type(dst_memory_type, &dst_type)) {
         wp::set_error_string("Invalid destination memory type %d", dst_memory_type);
         return false;
+    }
+    copy_params.dstMemoryType = dst_type;
+    if (dst_type == CU_MEMORYTYPE_HOST) {
+        copy_params.dstHost = reinterpret_cast<void*>(dst_handle);
+    } else if (dst_type == CU_MEMORYTYPE_DEVICE) {
+        copy_params.dstDevice = (CUdeviceptr)dst_handle;
+    } else {
+        copy_params.dstArray = reinterpret_cast<CUarray>(dst_handle);
     }
     copy_params.dstPitch = dst_pitch;
     copy_params.dstHeight = dst_height;
 
-    copy_params.srcMemoryType = static_cast<CUmemorytype>(src_memory_type);
-    if (src_memory_type == CU_MEMORYTYPE_HOST) {
-        copy_params.srcHost = reinterpret_cast<void*>(src_handle);
-    } else if (src_memory_type == CU_MEMORYTYPE_DEVICE) {
-        copy_params.srcDevice = static_cast<CUdeviceptr>(src_handle);
-    } else if (src_memory_type == CU_MEMORYTYPE_ARRAY) {
-        copy_params.srcArray = reinterpret_cast<CUarray>(src_handle);
-    } else {
+    CUmemorytype src_type;
+    if (!texture_memory_type(src_memory_type, &src_type)) {
         wp::set_error_string("Invalid source memory type %d", src_memory_type);
         return false;
+    }
+    copy_params.srcMemoryType = src_type;
+    if (src_type == CU_MEMORYTYPE_HOST) {
+        copy_params.srcHost = reinterpret_cast<void*>(src_handle);
+    } else if (src_type == CU_MEMORYTYPE_DEVICE) {
+        copy_params.srcDevice = (CUdeviceptr)src_handle;
+    } else {
+        copy_params.srcArray = reinterpret_cast<CUarray>(src_handle);
     }
     copy_params.srcPitch = src_pitch;
     copy_params.srcHeight = src_height;
@@ -409,6 +446,13 @@ uint64_t wp_texture_object_create_device(
         return 0;
     }
 
+#if WP_ENABLE_HIP
+    if (wp_texture_software_owns(array_handle))
+        return wp_texture_software_object_create(
+            context, array_handle, ndim, filter_mode, mip_filter_mode, address_modes, use_normalized_coords
+        );
+#endif
+
     ContextGuard guard(context);
 
     CUDA_RESOURCE_DESC res_desc = {};
@@ -446,11 +490,15 @@ uint64_t wp_texture_object_create_device(
     CUtexObject tex_object = 0;
     check_cu(cuTexObjectCreate_f(&tex_object, &res_desc, &tex_desc, nullptr));
 
-    return tex_object;
+    return (uint64_t)tex_object;
 }
 
 void wp_texture_object_destroy_device(void* context, uint64_t tex_handle)
 {
+#if WP_ENABLE_HIP
+    if (wp_texture_software_owns(tex_handle))
+        return wp_texture_software_object_destroy(context, tex_handle);
+#endif
     release_or_defer(ReleaseKind::TextureObject, context, tex_handle);
 }
 
@@ -465,7 +513,7 @@ uint64_t wp_surface_object_create_device(void* context, uint64_t array_handle)
     cudaSurfaceObject_t surface = 0;
     check_cuda(cudaCreateSurfaceObject(&surface, &desc));
 
-    return static_cast<uint64_t>(surface);
+    return (uint64_t)surface;
 }
 
 void wp_surface_object_destroy_device(void* context, uint64_t surface_handle)

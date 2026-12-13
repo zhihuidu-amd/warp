@@ -602,6 +602,7 @@ def main(argv: list[str] | None = None) -> int:
             "native/volume.cpp",
             "native/volume_builder.cpp",
             "native/texture.cpp",
+            "native/texture_software.cpp",
             "native/mathdx.cpp",
             "native/coloring.cpp",
             "native/deterministic.cpp",

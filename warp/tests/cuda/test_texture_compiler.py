@@ -407,11 +407,7 @@ class TestTextureCompiler(unittest.TestCase):
     pass
 
 
-# Textures need CUDA array / texture-object support, which the HIP backend does
-# not provide (warp/native/texture.cpp refuses outright). Drop HIP devices here
-# so the unsupported surface does not read as a compiler regression; a CUDA
-# build gets the same list it always did.
-devices = [device for device in get_selected_cuda_test_devices() if not device.is_hip]
+devices = get_selected_cuda_test_devices()
 for cuda_output, optimization_level in COMPILER_CONFIGS:
     for dimension, texture_cls, data_cls, shape in DIMENSION_CASES:
         for width_pair, vector_channels in WIDTH_CASES:

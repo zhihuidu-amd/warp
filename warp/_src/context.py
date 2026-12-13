@@ -6187,6 +6187,11 @@ class Device:
             generate CUDA binary files (cubin) for this device's architecture. ``False`` for CPU devices.
         is_mempool_supported (bool): Indicates whether the device supports using the ``cuMemAllocAsync`` and
             ``cuMemPool`` family of APIs for stream-ordered memory allocations. ``False`` for CPU devices.
+        is_texture_supported (bool): Indicates whether :class:`warp.Texture` objects can be created on this device.
+        is_texture_hardware_supported (bool): Indicates whether textures on this device are sampled by texture
+            hardware. ``False`` for CPU devices and for AMD GPUs without image support, which sample in software.
+        is_texture3d_hardware_supported (bool): Like ``is_texture_hardware_supported``, for 3D textures. ``False``
+            also on gfx90a, which samples 3D textures in software because it has no 3D linear filtering.
         is_ipc_supported (Optional[bool]): Indicates whether the device supports IPC.
 
             - ``True`` if supported.
@@ -6239,6 +6244,9 @@ class Device:
             self.is_concurrent_managed_access_supported = False
             self.is_mempool_supported = False
             self.is_mempool_enabled = False
+            self.is_texture_supported = True
+            self.is_texture_hardware_supported = False
+            self.is_texture3d_hardware_supported = False
             self.is_ipc_supported = False  # TODO: Support IPC for CPU arrays
             self.is_cubin_supported = False
             self.uuid = None
@@ -6270,6 +6278,13 @@ class Device:
                 runtime.core.wp_cuda_device_get_concurrent_managed_access_supported(ordinal) > 0
             )
             self.is_mempool_supported = runtime.core.wp_cuda_device_is_mempool_supported(ordinal) > 0
+            self.is_texture_supported = True
+            self.is_texture_hardware_supported = (
+                runtime.core.wp_cuda_device_is_texture_hardware_supported(ordinal, 2) > 0
+            )
+            self.is_texture3d_hardware_supported = (
+                runtime.core.wp_cuda_device_is_texture_hardware_supported(ordinal, 3) > 0
+            )
             if platform.system() == "Linux":
                 # Use None when IPC support cannot be determined
                 ipc_support_api_query = runtime.core.wp_cuda_device_is_ipc_supported(ordinal)
@@ -8433,6 +8448,8 @@ class Runtime:
             self.core.wp_cuda_device_get_concurrent_managed_access_supported.restype = ctypes.c_int
             self.core.wp_cuda_pointer_get_memory_kind.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
             self.core.wp_cuda_pointer_get_memory_kind.restype = ctypes.c_int
+            self.core.wp_cuda_device_is_texture_hardware_supported.argtypes = [ctypes.c_int, ctypes.c_int]
+            self.core.wp_cuda_device_is_texture_hardware_supported.restype = ctypes.c_int
             self.core.wp_cuda_device_is_mempool_supported.argtypes = [ctypes.c_int]
             self.core.wp_cuda_device_is_mempool_supported.restype = ctypes.c_int
             self.core.wp_cuda_device_is_ipc_supported.argtypes = [ctypes.c_int]

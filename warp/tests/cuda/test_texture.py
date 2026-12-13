@@ -4636,6 +4636,17 @@ def test_texture_sample_grad_moderate_cancellation(test, device):
     np.testing.assert_allclose(lod.grad.numpy(), expected_lod, rtol=1e-6, atol=0.0)
 
 
+def test_texture_interop_requires_hardware(test, device):
+    """Textures sampled in software have no CUDA array, texture or surface object to hand out."""
+    tex = wp.Texture2D(np.zeros((4, 4), dtype=np.float32), surface_access=True, device=device)
+    test.assertGreater(tex.id, 0)
+    for name in ("cuda_array", "cuda_texture", "cuda_surface"):
+        with test.assertRaisesRegex(RuntimeError, "samples textures in software"):
+            getattr(tex, name)
+    with test.assertRaisesRegex(RuntimeError, "samples textures in software"):
+        wp.Texture2D(cuda_array=1, device=device)
+
+
 class TestTexture(unittest.TestCase):
     def test_texture_cpu_rejects_compound_arrays(self):
         """Reject unsupported compound arrays before copying beyond CPU texture storage."""
@@ -4701,13 +4712,21 @@ class TestTexture(unittest.TestCase):
                 self.assertEqual(getattr(descriptor_type, field).offset, expected_offset)
 
 
-# Register tests - textures work on CPU and CUDA devices, but not on HIP:
-# warp/native/texture.cpp refuses every texture creation on a ROCm device, so
-# each registration below would raise the same "Textures are not supported"
-# error. Filter once here rather than at each one; the CPU registrations are
-# untouched and a CUDA build sees an unchanged list.
-cuda_devices = [device for device in get_selected_cuda_test_devices() if not device.is_hip]
-all_devices = [device for device in get_test_devices() if not device.is_hip]
+# Register tests
+cuda_devices = get_selected_cuda_test_devices()
+all_devices = get_test_devices()
+
+# Textures sampled in software (AMD GPUs without image hardware) have no CUDA array, texture or surface object
+# to hand out, so the tests that use those interop objects run only where texture hardware exists.
+interop_cuda_devices = [d for d in cuda_devices if d.is_texture_hardware_supported]
+interop_devices = [d for d in all_devices if not d.is_cuda or d.is_texture_hardware_supported]
+
+add_function_test(
+    TestTexture,
+    "test_texture_interop_requires_hardware",
+    test_texture_interop_requires_hardware,
+    devices=[d for d in cuda_devices if not d.is_texture_hardware_supported],
+)
 
 # Core texture tests - run on all devices (CPU + CUDA)
 add_function_test(
@@ -4769,31 +4788,31 @@ add_function_test(
     devices=cuda_devices,
 )
 add_function_test(
-    TestTexture, "test_texture2d_cuda_interop_handles", test_texture2d_cuda_interop_handles, devices=cuda_devices
+    TestTexture, "test_texture2d_cuda_interop_handles", test_texture2d_cuda_interop_handles, devices=interop_cuda_devices
 )
 add_function_test(
     TestTexture,
     "test_texture2d_cuda_array_wraps_non_mipmapped",
     test_texture2d_cuda_array_wraps_non_mipmapped,
-    devices=cuda_devices,
+    devices=interop_cuda_devices,
 )
 add_function_test(
     TestTexture,
     "test_texture2d_mipmapped_cuda_array_current_limitation",
     test_texture2d_mipmapped_cuda_array_current_limitation,
-    devices=cuda_devices,
+    devices=interop_cuda_devices,
 )
 add_function_test(
-    TestTexture, "test_texture3d_cuda_interop_handles", test_texture3d_cuda_interop_handles, devices=cuda_devices
+    TestTexture, "test_texture3d_cuda_interop_handles", test_texture3d_cuda_interop_handles, devices=interop_cuda_devices
 )
 add_function_test(
-    TestTexture, "test_texture_id_device_independent", test_texture_id_device_independent, devices=all_devices
+    TestTexture, "test_texture_id_device_independent", test_texture_id_device_independent, devices=interop_devices
 )
 add_function_test(
     TestTexture,
     "test_texture_handle_properties_host_vs_cuda",
     test_texture_handle_properties_host_vs_cuda,
-    devices=all_devices,
+    devices=interop_devices,
 )
 add_function_test(
     TestTexture, "test_texture2d_cuda_array_copy_api", test_texture2d_cuda_array_copy_api, devices=cuda_devices
@@ -4826,7 +4845,7 @@ add_function_test(
     TestTexture,
     "test_texture_del_during_graph_capture",
     test_texture_del_during_graph_capture,
-    devices=cuda_devices,
+    devices=interop_cuda_devices,
 )
 add_function_test(
     TestTexture,
@@ -4850,31 +4869,31 @@ add_function_test(
     TestTexture,
     "test_texture2d_cuda_surface_property_graph_capture_stability",
     test_texture2d_cuda_surface_property_graph_capture_stability,
-    devices=cuda_devices,
+    devices=interop_cuda_devices,
 )
 add_function_test(
     TestTexture,
     "test_texture2d_cuda_surface_property_api",
     test_texture2d_cuda_surface_property_api,
-    devices=cuda_devices,
+    devices=interop_cuda_devices,
 )
 add_function_test(
     TestTexture,
     "test_texture3d_cuda_surface_property_api",
     test_texture3d_cuda_surface_property_api,
-    devices=cuda_devices,
+    devices=interop_cuda_devices,
 )
 add_function_test(
     TestTexture,
     "test_texture2d_cuda_surface_property_requires_surface_access",
     test_texture2d_cuda_surface_property_requires_surface_access,
-    devices=cuda_devices,
+    devices=interop_cuda_devices,
 )
 add_function_test(
     TestTexture,
     "test_texture3d_cuda_surface_property_requires_surface_access",
     test_texture3d_cuda_surface_property_requires_surface_access,
-    devices=cuda_devices,
+    devices=interop_cuda_devices,
 )
 
 # Interpolation tests - run on all devices
@@ -5030,7 +5049,7 @@ add_function_test(
 )
 
 # 32-bit integer texture tests - run on all devices, since the point is that CPU and CUDA agree
-add_function_test(TestTexture, "test_texture_filter_modes", test_texture_filter_modes, devices=all_devices)
+add_function_test(TestTexture, "test_texture_filter_modes", test_texture_filter_modes, devices=interop_devices)
 add_function_test(
     TestTexture,
     "test_texture_sample_32bit_int",
@@ -5051,7 +5070,7 @@ add_function_test(
     TestTexture,
     "test_texture_uint32_storage_round_trip",
     test_texture_uint32_storage_round_trip,
-    devices=all_devices,
+    devices=interop_devices,
 )
 
 # Adjoint (gradient) tests - run on all devices

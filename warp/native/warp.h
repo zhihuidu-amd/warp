@@ -715,6 +715,7 @@ WP_API void* wp_cuda_device_get_primary_context(int ordinal);
 WP_API const char* wp_cuda_device_get_name(int ordinal);
 WP_API int wp_cuda_device_get_arch(int ordinal);
 WP_API int wp_cuda_device_get_sm_count(int ordinal);
+WP_API const char* wp_cuda_device_get_arch_name(int ordinal);  // AMD target name, empty for CUDA devices
 WP_API int wp_cuda_device_get_max_shared_memory(int ordinal);
 WP_API void wp_cuda_device_get_uuid(int ordinal, char uuid[16]);
 WP_API int wp_cuda_device_get_pci_domain_id(int ordinal);
@@ -727,6 +728,7 @@ WP_API int wp_cuda_device_get_host_native_atomic_supported(int ordinal);
 WP_API int wp_cuda_device_get_managed_memory_supported(int ordinal);
 WP_API int wp_cuda_device_get_concurrent_managed_access_supported(int ordinal);
 WP_API int wp_cuda_pointer_get_memory_kind(void* context, void* ptr);
+WP_API int wp_cuda_device_is_texture_hardware_supported(int ordinal, int ndim);
 WP_API int wp_cuda_device_is_mempool_supported(int ordinal);
 WP_API int wp_cuda_device_is_ipc_supported(int ordinal);
 WP_API int wp_cuda_device_set_mempool_release_threshold(int ordinal, uint64_t threshold);

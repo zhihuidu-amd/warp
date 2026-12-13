@@ -179,6 +179,11 @@ struct DeviceInfo {
     int is_ipc_supported = -1;
     int max_smem_bytes = 0;
     CUcontext primary_context = NULL;
+    int is_texture_hardware_supported = 1;
+    int is_texture3d_hardware_supported = 1;
+#if defined(WP_ENABLE_HIP) && WP_ENABLE_HIP
+    char arch_name[256] = "";  // target name, e.g. gfx942:sramecc+:xnack-
+#endif
 };
 
 struct ContextInfo {
@@ -312,6 +317,19 @@ int cuda_init()
                 check_cu(
                     cuDeviceGetAttribute_f(&g_devices[i].sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device)
                 );
+#if defined(WP_ENABLE_HIP) && WP_ENABLE_HIP
+                hipDeviceProp_t props;
+                if (check_cuda(hipGetDeviceProperties(&props, device)))
+                    snprintf(g_devices[i].arch_name, sizeof(g_devices[i].arch_name), "%s", props.gcnArchName);
+                // AMD GPUs without image hardware cannot create texture arrays or objects
+                check_cu(cuDeviceGetAttribute_f(
+                    &g_devices[i].is_texture_hardware_supported, hipDeviceAttributeImageSupport, device
+                ));
+                // HIP refuses 3D linear filtering on gfx90a by target name; texture.h selects the
+                // software sampler for its 3D textures by the same name, and the two must agree
+                g_devices[i].is_texture3d_hardware_supported
+                    = g_devices[i].is_texture_hardware_supported && strncmp(g_devices[i].arch_name, "gfx90a", 6) != 0;
+#endif
 #ifdef CUDA_VERSION
 #if CUDA_VERSION >= 12000
 #if defined(WP_ENABLE_HIP) && WP_ENABLE_HIP
@@ -2806,6 +2824,17 @@ int wp_cuda_device_get_sm_count(int ordinal)
     return 0;
 }
 
+const char* wp_cuda_device_get_arch_name(int ordinal)
+{
+#if defined(WP_ENABLE_HIP) && WP_ENABLE_HIP
+    if (ordinal >= 0 && ordinal < int(g_devices.size()))
+        return g_devices[ordinal].arch_name;
+#else
+    (void)ordinal;
+#endif
+    return "";
+}
+
 int wp_cuda_device_get_max_shared_memory(int ordinal)
 {
     if (ordinal >= 0 && ordinal < int(g_devices.size()))
@@ -2878,6 +2907,14 @@ int wp_cuda_device_get_concurrent_managed_access_supported(int ordinal)
 {
     if (ordinal >= 0 && ordinal < int(g_devices.size()))
         return g_devices[ordinal].concurrent_managed_access;
+    return 0;
+}
+
+int wp_cuda_device_is_texture_hardware_supported(int ordinal, int ndim)
+{
+    if (ordinal >= 0 && ordinal < int(g_devices.size()))
+        return ndim == 3 ? g_devices[ordinal].is_texture3d_hardware_supported
+                         : g_devices[ordinal].is_texture_hardware_supported;
     return 0;
 }
 
