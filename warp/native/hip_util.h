@@ -489,6 +489,12 @@ static inline hiprtcResult nvrtcGetSupportedArchs(int* archs)
 #ifndef CUDA_ERROR_INVALID_VALUE
 #define CUDA_ERROR_INVALID_VALUE hipErrorInvalidValue
 #endif  // CUDA_ERROR_INVALID_VALUE
+#ifndef CUDA_ERROR_INVALID_HANDLE
+#define CUDA_ERROR_INVALID_HANDLE hipErrorInvalidHandle
+#endif  // CUDA_ERROR_INVALID_HANDLE
+#ifndef CUDA_ERROR_STREAM_CAPTURE_IMPLICIT
+#define CUDA_ERROR_STREAM_CAPTURE_IMPLICIT hipErrorStreamCaptureImplicit
+#endif  // CUDA_ERROR_STREAM_CAPTURE_IMPLICIT
 // Stream creation flag. The runtime spelling; HIP names it hipStreamNonBlocking.
 #ifndef cudaStreamNonBlocking
 #define cudaStreamNonBlocking hipStreamNonBlocking
@@ -726,6 +732,33 @@ static inline hiprtcResult nvrtcGetSupportedArchs(int* archs)
 #ifndef cudaUserObjectNoDestructorSync
 #define cudaUserObjectNoDestructorSync hipUserObjectNoDestructorSync
 #endif  // cudaUserObjectNoDestructorSync
+#ifndef cudaUserObjectRelease
+#define cudaUserObjectRelease hipUserObjectRelease
+#endif  // cudaUserObjectRelease
+#ifndef cudaGraphGetRootNodes
+#define cudaGraphGetRootNodes hipGraphGetRootNodes
+#endif  // cudaGraphGetRootNodes
+#ifndef cudaKernelNodeParams
+#define cudaKernelNodeParams hipKernelNodeParams
+#endif  // cudaKernelNodeParams
+#ifndef cudaGraphAddKernelNode
+#define cudaGraphAddKernelNode hipGraphAddKernelNode
+#endif  // cudaGraphAddKernelNode
+// CUDA 13 added an edge-data argument to cudaGraphAddDependencies. HIP's version has none,
+// and Warp passes NULL there, so the argument is dropped.
+#ifndef cudaGraphAddDependencies
+#define cudaGraphAddDependencies(graph, from, to, edge_data, num_dependencies) \
+    hipGraphAddDependencies(graph, from, to, num_dependencies)
+#endif  // cudaGraphAddDependencies
+#ifndef cudaMemcpy3DParms
+#define cudaMemcpy3DParms hipMemcpy3DParms
+#endif  // cudaMemcpy3DParms
+#ifndef cudaGraphMemcpyNodeGetParams
+#define cudaGraphMemcpyNodeGetParams hipGraphMemcpyNodeGetParams
+#endif  // cudaGraphMemcpyNodeGetParams
+#ifndef cudaMemoryTypeUnregistered
+#define cudaMemoryTypeUnregistered hipMemoryTypeUnregistered
+#endif  // cudaMemoryTypeUnregistered
 #ifndef cudaMemPoolAttrReleaseThreshold
 #define cudaMemPoolAttrReleaseThreshold hipMemPoolAttrReleaseThreshold
 #endif  // cudaMemPoolAttrReleaseThreshold
@@ -783,6 +816,9 @@ static inline hiprtcResult nvrtcGetSupportedArchs(int* archs)
 #ifndef CU_STREAM_LEGACY
 #define CU_STREAM_LEGACY hipStreamLegacy
 #endif  // CU_STREAM_LEGACY
+#ifndef CU_STREAM_NON_BLOCKING
+#define CU_STREAM_NON_BLOCKING hipStreamNonBlocking
+#endif  // CU_STREAM_NON_BLOCKING
 #ifndef CU_EVENT_DEFAULT
 #define CU_EVENT_DEFAULT hipEventDefault
 #endif  // CU_EVENT_DEFAULT
@@ -879,6 +915,21 @@ using cudaSurfaceObject_t = wp_hip_handle<hipSurfaceObject_t>;
 #endif  // cudaDestroySurfaceObject
 using nvrtcProgram = hiprtcProgram;
 using nvrtcResult = hiprtcResult;
+
+// hiprtc cannot produce LTO IR, which CUDA uses as input to an external device linker. warp.cu
+// selects this output only when the caller asks for a .ltoir file or passes LTO IR inputs, and
+// neither is supported on HIP. These stubs let warp.cu compile and make such a request fail.
+static inline nvrtcResult nvrtcGetLTOIRSize(nvrtcProgram, size_t* size)
+{
+    if (size)
+        *size = 0;
+    return HIPRTC_ERROR_INTERNAL_ERROR;
+}
+
+static inline nvrtcResult nvrtcGetLTOIR(nvrtcProgram, char*)
+{
+    return HIPRTC_ERROR_INTERNAL_ERROR;
+}
 using CUresult = hipError_t;
 using CUdevice = hipDevice_t;
 // HIP has a real context type (hipCtx_t). Aliasing CUcontext to a stand-in

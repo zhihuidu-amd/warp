@@ -166,19 +166,21 @@ __hostdev__ [[nodiscard]] inline constexpr Type Min(Type a, Type b) noexcept
 // args to deduce to the same `Type`, so calls like `Min(uint32_t, size_t)`
 // would otherwise fall through to the float/double overloads with equal
 // implicit-conversion cost — ambiguous. These integer overloads win.
-__hostdev__ [[nodiscard]] inline constexpr int32_t Min(int32_t a, int32_t b) noexcept
+// HIP: clang rejects a C++11 attribute after __host__ __device__ in a non-template definition at
+// namespace scope, so [[nodiscard]] comes first in these definitions. Class members and templates are fine.
+[[nodiscard]] __hostdev__ inline constexpr int32_t Min(int32_t a, int32_t b) noexcept
 {
     return a < b ? a : b;
 }
-__hostdev__ [[nodiscard]] inline constexpr uint32_t Min(uint32_t a, uint32_t b) noexcept
+[[nodiscard]] __hostdev__ inline constexpr uint32_t Min(uint32_t a, uint32_t b) noexcept
 {
     return a < b ? a : b;
 }
-__hostdev__ [[nodiscard]] inline float Min(float a, float b) noexcept
+[[nodiscard]] __hostdev__ inline float Min(float a, float b) noexcept
 {
     return fminf(a, b);
 }
-__hostdev__ [[nodiscard]] inline double Min(double a, double b) noexcept
+[[nodiscard]] __hostdev__ inline double Min(double a, double b) noexcept
 {
     return fmin(a, b);
 }
@@ -189,29 +191,29 @@ __hostdev__ [[nodiscard]] inline constexpr Type Max(Type a, Type b) noexcept
     return (a > b) ? a : b;
 }
 // See Min above: these integer overloads disambiguate mixed-int calls.
-__hostdev__ [[nodiscard]] inline constexpr int32_t Max(int32_t a, int32_t b) noexcept
+[[nodiscard]] __hostdev__ inline constexpr int32_t Max(int32_t a, int32_t b) noexcept
 {
     return a > b ? a : b;
 }
-__hostdev__ [[nodiscard]] inline constexpr uint32_t Max(uint32_t a, uint32_t b) noexcept
+[[nodiscard]] __hostdev__ inline constexpr uint32_t Max(uint32_t a, uint32_t b) noexcept
 {
     return a > b ? a : b;
 }
-__hostdev__ [[nodiscard]] inline float Max(float a, float b) noexcept
+[[nodiscard]] __hostdev__ inline float Max(float a, float b) noexcept
 {
     return fmaxf(a, b);
 }
-__hostdev__ [[nodiscard]] inline double Max(double a, double b) noexcept
+[[nodiscard]] __hostdev__ inline double Max(double a, double b) noexcept
 {
     return fmax(a, b);
 }
 //@{
 /// @brief Clamp @c x to the closed interval [@c a, @c b].
-__hostdev__ [[nodiscard]] inline float Clamp(float x, float a, float b) noexcept
+[[nodiscard]] __hostdev__ inline float Clamp(float x, float a, float b) noexcept
 {
     return Max(Min(x, b), a);
 }
-__hostdev__ [[nodiscard]] inline double Clamp(double x, double a, double b) noexcept
+[[nodiscard]] __hostdev__ inline double Clamp(double x, double a, double b) noexcept
 {
     return Max(Min(x, b), a);
 }
@@ -219,11 +221,11 @@ __hostdev__ [[nodiscard]] inline double Clamp(double x, double a, double b) noex
 
 //@{
 /// @brief Fractional part of @c x, i.e. @c x @c - @c floor(x). Always non-negative.
-__hostdev__ [[nodiscard]] inline float Fract(float x) noexcept
+[[nodiscard]] __hostdev__ inline float Fract(float x) noexcept
 {
     return x - floorf(x);
 }
-__hostdev__ [[nodiscard]] inline double Fract(double x) noexcept
+[[nodiscard]] __hostdev__ inline double Fract(double x) noexcept
 {
     return x - floor(x);
 }
@@ -231,11 +233,11 @@ __hostdev__ [[nodiscard]] inline double Fract(double x) noexcept
 
 //@{
 /// @brief Floor of @c x as a 32-bit signed integer (truncation toward -inf).
-__hostdev__ [[nodiscard]] inline int32_t Floor(float x) noexcept
+[[nodiscard]] __hostdev__ inline int32_t Floor(float x) noexcept
 {
     return int32_t(floorf(x));
 }
-__hostdev__ [[nodiscard]] inline int32_t Floor(double x) noexcept
+[[nodiscard]] __hostdev__ inline int32_t Floor(double x) noexcept
 {
     return int32_t(floor(x));
 }
@@ -243,11 +245,11 @@ __hostdev__ [[nodiscard]] inline int32_t Floor(double x) noexcept
 
 //@{
 /// @brief Ceil of @c x as a 32-bit signed integer (rounding toward +inf).
-__hostdev__ [[nodiscard]] inline int32_t Ceil(float x) noexcept
+[[nodiscard]] __hostdev__ inline int32_t Ceil(float x) noexcept
 {
     return int32_t(ceilf(x));
 }
-__hostdev__ [[nodiscard]] inline int32_t Ceil(double x) noexcept
+[[nodiscard]] __hostdev__ inline int32_t Ceil(double x) noexcept
 {
     return int32_t(ceil(x));
 }
@@ -305,12 +307,12 @@ __hostdev__ [[nodiscard]] inline int Abs(int x) noexcept
 /// @details Exact for every input, because @c x - floor(x) has no rounding
 /// error. The shorter @c floor(x + 0.5) rounds the sum first, which moves
 /// e.g. @c 0.49999997f to 1 and @c 8388609.f to 8388610.
-__hostdev__ [[nodiscard]] inline int32_t Round(float x) noexcept
+[[nodiscard]] __hostdev__ inline int32_t Round(float x) noexcept
 {
     const float f = floorf(x);
     return int32_t(f) + (x - f >= 0.5f);
 }
-__hostdev__ [[nodiscard]] inline int32_t Round(double x) noexcept
+[[nodiscard]] __hostdev__ inline int32_t Round(double x) noexcept
 {
     const double f = floor(x);
     return int32_t(f) + (x - f >= 0.5);
@@ -349,11 +351,11 @@ __hostdev__ [[nodiscard]] inline CoordT RoundDown(const Vec3T<RealT>& xyz) noexc
 
 //@{
 /// Return the square root of a floating-point value.
-__hostdev__ [[nodiscard]] inline float Sqrt(float x) noexcept
+[[nodiscard]] __hostdev__ inline float Sqrt(float x) noexcept
 {
     return sqrtf(x);
 }
-__hostdev__ [[nodiscard]] inline double Sqrt(double x) noexcept
+[[nodiscard]] __hostdev__ inline double Sqrt(double x) noexcept
 {
     return sqrt(x);
 }
@@ -1320,13 +1322,13 @@ public:
 }; // Vec2<T>
 
 /// @brief Return a single precision floating-point vector of this coordinate
-__hostdev__ [[nodiscard]] inline constexpr Vec2<float> Coord2::asVec2s() const noexcept
+[[nodiscard]] __hostdev__ inline constexpr Vec2<float> Coord2::asVec2s() const noexcept
 {
     return Vec2<float>(float(mVec[0]), float(mVec[1]));
 }
 
 /// @brief Return a double precision floating-point vector of this coordinate
-__hostdev__ [[nodiscard]] inline constexpr Vec2<double> Coord2::asVec2d() const noexcept
+[[nodiscard]] __hostdev__ inline constexpr Vec2<double> Coord2::asVec2d() const noexcept
 {
     return Vec2<double>(double(mVec[0]), double(mVec[1]));
 }
@@ -2011,13 +2013,13 @@ public:
 }; // Vec3<T>
 
 /// @brief Return a single precision floating-point vector of this coordinate
-__hostdev__ [[nodiscard]] inline constexpr Vec3<float> Coord::asVec3s() const noexcept
+[[nodiscard]] __hostdev__ inline constexpr Vec3<float> Coord::asVec3s() const noexcept
 {
     return Vec3<float>(float(mVec[0]), float(mVec[1]), float(mVec[2]));
 }
 
 /// @brief Return a double precision floating-point vector of this coordinate
-__hostdev__ [[nodiscard]] inline constexpr Vec3<double> Coord::asVec3d() const noexcept
+[[nodiscard]] __hostdev__ inline constexpr Vec3<double> Coord::asVec3d() const noexcept
 {
     return Vec3<double>(double(mVec[0]), double(mVec[1]), double(mVec[2]));
 }
